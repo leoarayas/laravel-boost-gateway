@@ -69,6 +69,8 @@ boost_use_project({ project: "folvia" })   -> switch; the next tool call hits th
 
 `use_project` accepts an absolute path, a folder name, a worktree name (`_wt-folvia-pr36-review`), a configured alias, or a unique prefix. The active project is also reported in the server `instructions` returned by `initialize`.
 
+Lookup order for a name: alias → absolute path → `~/Sites`/`~/repos` → `<root>/<name>`, `<root>/_wt-<name>`, `<root>/wt-<name>` → unique prefix. Anything without `artisan` is rejected.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -87,11 +89,44 @@ boost_use_project({ project: "folvia" })   -> switch; the next tool call hits th
 - **stdio only.** The proxy speaks JSON-RPC over stdio; wrap it with any stdio↔HTTP bridge if a client needs HTTP.
 - Boost's `resources/*` and `prompts/*` are forwarded untouched; server notifications (for example `tools/list_changed`) are passed through.
 
+## Updating
+
+```bash
+git -C ~/Sites/laravel-boost-gateway pull
+# McpMux: bounce the server so the daemon spawns the new code
+mcpmux-cli servers disable laravel-boost --space <space-uuid> --yes
+mcpmux-cli servers enable  laravel-boost --space <space-uuid>
+```
+
+Other clients pick it up when they restart. There is no cache to clear: `state.json` only stores the project path.
+
+## Testing
+
+```bash
+node test/smoke.mjs ~/Sites/my-app                      # basic: initialize, tools, status, application-info
+node test/smoke.mjs ~/Sites/my-app ~/Sites/other-app    # also switches with use_project and re-checks status
+```
+
+The smoke test spawns the gateway with a throwaway state dir, so it never touches your real pointer. It exits non-zero on the first failure. Requirements: a Laravel project with `laravel/boost` installed.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `tools/list` only returns `use_project` and `status` | No project attached yet. Call `use_project` (or `boost.mjs use`). If a hub cached the short list after a cold start, bounce the server once. |
+| `status` shows `boostInstalled: false` | That project has no `vendor/laravel/boost`: `composer require laravel/boost --dev && php artisan boost:install`. |
+| `No Laravel project found` | No `artisan` in the resolved path. Pass an absolute path, or add the root to `BOOST_ROOTS`. |
+| `ambiguous project "x"` | Several folders share the prefix. Use the full folder name. |
+| `Could not spawn php` / `no php binary found` | Set `BOOST_PHP` (on Windows: `...\herd\bin\php84\php.exe`, not the `.bat` shim). |
+| The child dies repeatedly | Run `php <project>/artisan boost:mcp` by hand and check its stderr; the gateway logs child output to its own stderr. |
+| Tools show up only after restarting the client | The client caches the tool list. The gateway emits `notifications/tools/list_changed` after a switch; clients that ignore it need a reconnect. |
+
 ## Development
 
 ```bash
 node --check index.mjs
 node --check boost.mjs
+node test/smoke.mjs <project> [other-project]
 ```
 
 There is no build step and no dependency: two files of plain Node ESM.
