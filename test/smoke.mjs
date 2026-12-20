@@ -4,6 +4,8 @@
  *
  *   node test/smoke.mjs [projectPath] [otherProjectPath]
  *
+ * A project can be a local path or an `ssh://host/absolute/path` remote.
+ *
  * The first project is used as the initial target; when a second Laravel
  * project is given, the test also switches to it with `use_project` and checks
  * that the backend really changed. Exits non-zero on the first failure.
@@ -16,16 +18,17 @@ import { fileURLToPath } from 'node:url';
 
 const gateway = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'index.mjs');
 const [project, otherProject] = process.argv.slice(2);
+const asProject = (value) => (value && value.startsWith('ssh://') ? value.replace(/\/+$/, '') : resolve(value));
 
 if (!project) {
-  console.error('usage: node test/smoke.mjs <projectPath> [otherProjectPath]');
+  console.error('usage: node test/smoke.mjs <projectPath|ssh://host/path> [otherProjectPath]');
   process.exit(2);
 }
 
 const stateDir = mkdtempSync(join(tmpdir(), 'boost-gateway-smoke-'));
 const child = spawn(process.execPath, [gateway], {
   stdio: ['pipe', 'pipe', 'pipe'],
-  env: { ...process.env, BOOST_STATE_DIR: stateDir, BOOST_PROJECT: resolve(project) },
+  env: { ...process.env, BOOST_STATE_DIR: stateDir, BOOST_PROJECT: asProject(project) },
 });
 
 let buffer = '';
@@ -95,17 +98,17 @@ try {
 
   const status = await call('status', {});
   const statusPayload = JSON.parse(text(status));
-  check('status has the initial project', statusPayload.project === resolve(project), statusPayload.project);
+  check('status has the initial project', statusPayload.project === asProject(project), statusPayload.project);
   check('status: artisan present', statusPayload.artisan === true);
 
   const info = await call('application-info', {});
   check('application-info answers', !info.result?.isError, text(info).slice(0, 120));
 
   if (otherProject) {
-    const switched = await call('use_project', { project: resolve(otherProject) });
+    const switched = await call('use_project', { project: asProject(otherProject) });
     check('use_project', !switched.result?.isError, text(switched));
     const after = JSON.parse(text(await call('status', {})));
-    check('status follows the switch', after.project === resolve(otherProject), after.project);
+    check('status follows the switch', after.project === asProject(otherProject), after.project);
   }
 
   const bad = await call('use_project', { project: '__definitely_not_a_project__' });

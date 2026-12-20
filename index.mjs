@@ -12,17 +12,21 @@
  * stdout is JSON-RPC only; everything human goes to stderr.
  *
  * Env:
- *   BOOST_PROJECT     absolute project path (overrides the state file)
+ *   BOOST_PROJECT     absolute project path or `ssh://host/path` (overrides the state file)
  *   BOOST_STATE_DIR   where state.json lives (default ~/.mcpmux-boost)
- *   BOOST_PHP         php binary (default: auto-detect Herd/Homebrew/usr)
+ *   BOOST_PHP         php binary for local projects (default: auto-detect Herd/Homebrew/usr)
  *   BOOST_ROOTS       extra project roots, separated by the OS path delimiter
+ *   BOOST_SSH         ssh binary (default: OpenSSH on Windows, else `ssh`)
+ *   BOOST_SSH_PHP     remote php command for `ssh://` projects (default: `php`)
+ *   BOOST_SSH_PATH    remote PATH prepend for that php (default: `$HOME/.local/share/lerd/bin`)
  */
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { parseRemote, remoteBoostCommand, remoteProjectInfo, sshArgs, sshBinary } from './lib.mjs';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const SERVER_NAME = 'laravel-boost-gateway';
 const STATE_DIR = process.env.BOOST_STATE_DIR || join(homedir(), '.mcpmux-boost');
 const STATE_FILE = join(STATE_DIR, 'state.json');
@@ -33,13 +37,13 @@ const CONTROL_TOOLS = [
   {
     name: 'use_project',
     description:
-      'Point Laravel Boost at another project and restart its backend. Call this before working on a project other than the current one (the active project is returned by `status`). Accepts an absolute path, a folder name under ~/Sites or ~/repos, or a worktree name such as `_wt-folvia-pr36-review`.',
+      'Point Laravel Boost at another project and restart its backend. Call this before working on a project other than the current one (the active project is returned by `status`). Accepts an absolute path, a folder name under ~/Sites or ~/repos, a worktree name such as `_wt-folvia-pr36-review`, or a remote project as `ssh://<host>/<absolute-path>` (for example `ssh://alfred/repos/arven-app`).',
     inputSchema: {
       type: 'object',
       properties: {
         project: {
           type: 'string',
-          description: 'Absolute path, folder name, or worktree name of the Laravel project.',
+          description: 'Absolute path, folder name, worktree name, or ssh://host/path of the Laravel project.',
         },
       },
       required: ['project'],
@@ -48,7 +52,7 @@ const CONTROL_TOOLS = [
   {
     name: 'status',
     description:
-      'Report which Laravel project Boost is currently attached to, whether artisan/vendor/laravel/boost are present, and whether the backend process is alive.',
+      'Report which Laravel project Boost is currently attached to (local or ssh://), whether artisan/vendor/laravel/boost are present, and whether the backend process is alive.',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -162,11 +166,22 @@ function isProject(dir) {
   }
 }
 
-/** Resolve an absolute path, folder name, worktree name, alias, or unique prefix. */
+/** Resolve an absolute path, folder name, worktree name, alias, unique prefix, or ssh://host/path. */
 function resolveProject(input) {
   if (!input || typeof input !== 'string') return null;
   const trimmed = input.trim().replace(/^"|"$/g, '');
   const raw = projectAliases()[trimmed.toLowerCase()] ?? trimmed;
+
+  const remote = parseRemote(raw);
+  if (remote) {
+    const info = remoteProjectInfo(remote);
+    if (info.artisan) return remote.shorthand;
+    log(
+      `ssh project ${remote.shorthand} is not usable: ${info.reachable ? 'no artisan there' : `ssh failed${info.stderr ? ` (${info.stderr})` : ''}`}`,
+    );
+    return null;
+  }
+
   const expanded = raw.startsWith('~') ? join(homedir(), raw.slice(1)) : raw;
 
   if (isAbsolute(expanded) && isProject(expanded)) return resolve(expanded);
@@ -243,18 +258,31 @@ function startChild(dir) {
   stopChild();
   target = dir;
   childInfo = null;
-  phpPath = detectPhp(dir);
-  if (!phpPath) {
-    log('no php binary found; set BOOST_PHP');
-    return false;
+
+  const remote = parseRemote(dir);
+  let spawned;
+
+  if (remote) {
+    phpPath = process.env.BOOST_SSH_PHP || 'php';
+    log(`spawning boost over ssh for ${remote.shorthand} using ${phpPath}`);
+    spawned = spawn(sshBinary(), sshArgs(remote.host, remoteBoostCommand(remote.dir)), {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } else {
+    phpPath = detectPhp(dir);
+    if (!phpPath) {
+      log('no php binary found; set BOOST_PHP');
+      return false;
+    }
+    log(`spawning boost for ${dir} using ${phpPath}`);
+    spawned = spawn(phpPath, [join(dir, 'artisan'), 'boost:mcp'], {
+      cwd: dir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
   }
 
-  log(`spawning boost for ${dir} using ${phpPath}`);
-  const spawned = spawn(phpPath, [join(dir, 'artisan'), 'boost:mcp'], {
-    cwd: dir,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
   child = spawned;
 
   let stdoutBuffer = '';
@@ -399,12 +427,33 @@ function textResult(text, isError = false) {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
 }
 
-function statusPayload() {
-  const boostInstalled = target ? existsSync(join(target, 'vendor', 'laravel', 'boost')) : false;
+function boostInstalledAt(spec) {
+  if (!spec) return false;
+  const remote = parseRemote(spec);
+  if (remote) return remoteProjectInfo(remote, { withBoost: true }).boost;
+  return existsSync(join(spec, 'vendor', 'laravel', 'boost'));
+}
+
+async function statusPayload() {
+  const remote = parseRemote(target);
+  if (remote) {
+    const info = remoteProjectInfo(remote, { withBoost: true });
+    return {
+      project: target,
+      remote: remote.host,
+      artisan: info.artisan,
+      boostInstalled: info.boost,
+      php: `${phpPath ?? process.env.BOOST_SSH_PHP ?? 'php'} over ssh ${remote.host}`,
+      backendAlive: childAlive(),
+      backendReady: childReady,
+      server: childInfo,
+    };
+  }
+
   return {
     project: target,
     artisan: target ? existsSync(join(target, 'artisan')) : false,
-    boostInstalled,
+    boostInstalled: boostInstalledAt(target),
     php: phpPath ?? detectPhp(target),
     backendAlive: childAlive(),
     backendReady: childReady,
@@ -413,21 +462,21 @@ function statusPayload() {
 }
 
 async function handleStatus() {
-  return textResult(JSON.stringify(statusPayload(), null, 2));
+  return textResult(JSON.stringify(await statusPayload(), null, 2));
 }
 
 async function handleUseProject(args) {
   const resolvedProject = resolveProject(args?.project);
   if (!resolvedProject) {
     return textResult(
-      `No Laravel project found for "${args?.project ?? ''}". Tried absolute paths, ~/Sites, ~/repos, and _wt-/wt- prefixes.`,
+      `No Laravel project found for "${args?.project ?? ''}". Tried absolute paths, ~/Sites, ~/repos, ssh://host/path, and _wt-/wt- prefixes.`,
       true,
     );
   }
 
   const previous = target;
   if (!startChild(resolvedProject)) {
-    return textResult('Could not spawn php. Set BOOST_PHP to the php binary.', true);
+    return textResult('Could not spawn php. Set BOOST_PHP (local) or BOOST_SSH_PHP (ssh://) to the php binary.', true);
   }
 
   try {
@@ -443,7 +492,7 @@ async function handleUseProject(args) {
   // Lets the client (and any hub in between) re-list: on a cold start the
   // child's tools only exist once a project has been attached.
   send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
-  const boostInstalled = existsSync(join(resolvedProject, 'vendor', 'laravel', 'boost'));
+  const boostInstalled = boostInstalledAt(resolvedProject);
   const notes = [
     `Laravel Boost now targets ${resolvedProject}`,
     previous && previous !== resolvedProject ? `(was ${previous})` : '',
@@ -478,7 +527,7 @@ function withControlTools(result) {
 function instructionsFor(result) {
   const base = result?.instructions ? `${result.instructions}\n\n` : '';
   const where = target ? `attached to ${target}` : 'not attached to any project yet';
-  return `${base}This Laravel Boost gateway is ${where}. Before inspecting a different project, call use_project with its path or folder name; the tool set stays the same, only the app behind it changes.`;
+  return `${base}This Laravel Boost gateway is ${where}. Before inspecting a different project, call use_project with its path, folder name, or ssh://host/path; the tool set stays the same, only the app behind it changes.`;
 }
 
 function onClientMessage(msg) {

@@ -12,6 +12,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { parseRemote, remoteProjectInfo } from './lib.mjs';
 
 const STATE_DIR = process.env.BOOST_STATE_DIR || join(homedir(), '.mcpmux-boost');
 const STATE_FILE = join(STATE_DIR, 'state.json');
@@ -60,6 +61,15 @@ const aliases = () =>
 function resolveProject(input) {
   const trimmed = input.trim().replace(/^"|"$/g, '');
   const raw = aliases()[trimmed.toLowerCase()] ?? trimmed;
+
+  const remote = parseRemote(raw);
+  if (remote) {
+    const info = remoteProjectInfo(remote);
+    if (info.artisan) return remote.shorthand;
+    console.error(`ssh project ${remote.shorthand} is not usable: ${info.reachable ? 'no artisan there' : 'ssh failed'}`);
+    process.exit(1);
+  }
+
   const expanded = raw.startsWith('~') ? join(homedir(), raw.slice(1)) : raw;
   if (isAbsolute(expanded) && isProject(expanded)) return resolve(expanded);
 
@@ -92,11 +102,24 @@ function readState() {
 
 const [, , command, ...args] = process.argv;
 
+/** `ssh://` aliases (for example `arven=ssh://alfred/repos/arven-app`). */
+function remoteAliases() {
+  return Object.entries(aliases())
+    .map(([name, value]) => ({ name, remote: parseRemote(value) }))
+    .filter((entry) => entry.remote);
+}
+
 if (command === 'list') {
   const current = readState()?.project;
   for (const project of projects()) {
     const mark = project.dir === current ? '*' : ' ';
     console.log(`${mark} ${project.name.padEnd(34)} ${project.boost ? 'boost' : '     '}  ${project.dir}`);
+  }
+  for (const { name, remote } of remoteAliases()) {
+    const info = remoteProjectInfo(remote, { withBoost: true });
+    const mark = remote.shorthand === current ? '*' : ' ';
+    const status = info.artisan ? (info.boost ? 'boost' : '     ') : '  ?? ';
+    console.log(`${mark} ${name.padEnd(34)} ${status}  ${remote.shorthand}  (ssh ${remote.host})`);
   }
 } else if (command === 'use') {
   if (!args[0]) {
@@ -106,25 +129,41 @@ if (command === 'list') {
   const dir = resolveProject(args[0]);
   mkdirSync(STATE_DIR, { recursive: true });
   writeFileSync(STATE_FILE, `${JSON.stringify({ project: dir, updatedAt: new Date().toISOString() }, null, 2)}\n`);
-  console.log(`boost -> ${dir}`);
-  if (!hasBoost(dir)) console.log('  (laravel/boost no está en vendor: el MCP arrancará sin tools)');
+  const remote = parseRemote(dir);
+  console.log(`boost -> ${dir}${remote ? `  (ssh ${remote.host})` : ''}`);
+  if (remote) {
+    if (!remoteProjectInfo(remote, { withBoost: true }).boost) {
+      console.log('  (laravel/boost no está en vendor: el MCP arrancará sin tools)');
+    }
+  } else if (!hasBoost(dir)) {
+    console.log('  (laravel/boost no está en vendor: el MCP arrancará sin tools)');
+  }
   console.log('  el gateway en McpMux toma el cambio cuando el agente llame use_project o al reconectar');
 } else if (command === 'status') {
   const state = readState();
   const dir = state?.project ?? null;
   console.log(`project: ${dir ?? '(sin asignar)'}`);
   if (dir) {
-    console.log(`artisan: ${existsSync(join(dir, 'artisan')) ? 'ok' : 'falta'}`);
-    console.log(`boost:   ${hasBoost(dir) ? 'ok' : 'falta (vendor/laravel/boost)'}`);
+    const remote = parseRemote(dir);
+    if (remote) {
+      const info = remoteProjectInfo(remote, { withBoost: true });
+      console.log(`ssh:     ${remote.host}${info.reachable ? '' : ' (sin respuesta)'}`);
+      console.log(`artisan: ${info.artisan ? 'ok' : 'falta'}`);
+      console.log(`boost:   ${info.boost ? 'ok' : 'falta (vendor/laravel/boost)'}`);
+    } else {
+      console.log(`artisan: ${existsSync(join(dir, 'artisan')) ? 'ok' : 'falta'}`);
+      console.log(`boost:   ${hasBoost(dir) ? 'ok' : 'falta (vendor/laravel/boost)'}`);
+    }
   }
   console.log(`state:   ${STATE_FILE}`);
 } else {
   console.log(`Laravel Boost gateway helper
 
   node boost.mjs list
-  node boost.mjs use <proyecto|ruta>
+  node boost.mjs use <proyecto|ruta|ssh://host/ruta>
   node boost.mjs status
 
-Variables: BOOST_STATE_DIR, BOOST_ROOTS (roots separados por "${delimiter}"), BOOST_PROJECT, BOOST_PHP`);
+Variables: BOOST_STATE_DIR, BOOST_ROOTS (roots separados por "${delimiter}"), BOOST_PROJECT, BOOST_PHP,
+           BOOST_SSH, BOOST_SSH_PHP, BOOST_SSH_PATH`);
   process.exit(command ? 1 : 0);
 }
