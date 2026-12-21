@@ -145,7 +145,7 @@ calls take 2-4 s. `ssh://` avoids the share entirely; the local path still works
 for projects on local disk.
 
 If non-interactive SSH cannot find `php`, set `BOOST_SSH_PATH` (for example
-`$HOME/.local/share/lerd/bin` on a Lerd host, or an asdf/mise shim directory).
+`$HOME/.local/bin`, or the bin/shim directory of your PHP version manager).
 A leading `$HOME` in that value is expanded on the remote host; the rest is
 shell-quoted.
 

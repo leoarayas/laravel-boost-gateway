@@ -12,9 +12,9 @@ import { parseRemote, sshArgs } from '../lib.mjs';
 
 test('SSH destinations cannot be parsed as command-line options', () => {
   assert.equal(parseRemote('ssh://-invalid/repos/app'), null);
-  assert.equal(parseRemote('ssh://user@alfred/repos/app/').shorthand, 'ssh://user@alfred/repos/app');
+  assert.equal(parseRemote('ssh://user@builder/repos/app/').shorthand, 'ssh://user@builder/repos/app');
   assert.equal(parseRemote('ssh://2001:db8::1/repos/app').host, '2001:db8::1');
-  assert.deepEqual(sshArgs('alfred', 'test').slice(-3), ['--', 'alfred', 'test']);
+  assert.deepEqual(sshArgs('builder', 'test').slice(-3), ['--', 'builder', 'test']);
 });
 
 async function mockSsh() {

@@ -164,7 +164,7 @@ export async function remoteProjectInfo(remote, { signal } = {}) {
 /**
  * Remote command line that runs `artisan boost:mcp` for a remote project.
  * `BOOST_SSH_PATH` is prepended to PATH when set (useful when non-interactive
- * SSH does not source the login profile, e.g. asdf, mise, Herd or Lerd);
+ * SSH does not source the login profile, e.g. asdf, mise or Herd);
  * `BOOST_SSH_PHP` picks the binary (default: `php`).
  *
  * Configured values are shell-quoted: they are trusted operator input, but
