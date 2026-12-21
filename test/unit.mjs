@@ -147,8 +147,7 @@ test('projectRoots de-duplicates and ignores missing or file roots', (t) => {
   mkdirSync(good);
   writeFileSync(file, '');
   const roots = projectRoots({ BOOST_ROOTS: [good, good, file, join(base, 'missing')].join(delimiter) });
-  assert.ok(roots.includes(resolve(good)));
-  assert.equal(roots.filter((entry) => entry === resolve(good)).length, 1);
+  assert.deepEqual(roots, [resolve(good)]);
   assert.ok(!roots.includes(resolve(file)));
 });
 

@@ -127,12 +127,17 @@ export function sshArgs(host, remoteCommand, port = null) {
   return args;
 }
 
+function sshProbeTimeout() {
+  const value = Number(process.env.BOOST_SSH_PROBE_TIMEOUT_MS);
+  return Number.isInteger(value) && value > 0 && value <= 2_147_483_647 ? value : 15_000;
+}
+
 /** Runs a shell snippet on the remote host without blocking the gateway. */
 function runRemote(host, remoteCommand, signal, port = null) {
   return new Promise((resolve) => {
     execFile(sshBinary(), sshArgs(host, remoteCommand, port), {
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: sshProbeTimeout(),
       signal,
       windowsHide: true,
     }, (error, stdout, stderr) => {

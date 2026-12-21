@@ -167,7 +167,7 @@ test('SSH project switches stay responsive and preserve the backend on failure',
   const beforeReinit = select('slow');
   await reinitProbe;
   const reinit = request('initialize', {});
-  assert.match((await reinit.reply).error.message, /changing projects/);
+  assert.match((await reinit.reply).error.message, /Already initialized/);
   child.send('finish probe');
   assert.equal((await beforeReinit.reply).result.isError, undefined);
   assert.equal(await toolsContain('slow'), true);

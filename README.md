@@ -163,6 +163,7 @@ shell-quoted.
 | `BOOST_SSH_PATH` | — | Directory prepended to the remote `PATH`; a leading `$HOME` expands remotely |
 | `BOOST_INITIALIZE_TIMEOUT_MS` | `30000` | Maximum time in milliseconds to initialize a local backend |
 | `BOOST_SSH_INITIALIZE_TIMEOUT_MS` | `30000` | Maximum time in milliseconds to initialize an SSH backend |
+| `BOOST_SSH_PROBE_TIMEOUT_MS` | `15000` | Maximum time for the `artisan`/`boost` probe before spawn (counts toward SSH startup) |
 | `BOOST_REQUEST_TIMEOUT_MS` | `180000` | Timeout for a forwarded Boost request; timed-out work is cancelled |
 | `BOOST_REMOTE_CACHE_MS` | `5000` | How long a remote `artisan`/`boost` probe is cached (`0` disables) |
 
@@ -192,7 +193,9 @@ the next reconnect starts from `BOOST_PROJECT` again. Use one or the other.
 - Boost's `resources/*` and `prompts/*` are forwarded when the attached backend
   advertises them at `initialize`; a cold start without a backend can only
   advertise `tools`, so reconnect after attaching if you need those
-  capabilities. Server notifications (for example `tools/list_changed`) are
+  capabilities. Capabilities are a snapshot of the backend used at
+  `initialize`: switching to a backend with different capabilities needs a
+  reconnect too. Server notifications (for example `tools/list_changed`) are
   passed through, and server-initiated requests (roots, sampling) are relayed
   both ways, including cancellation.
 - Switching to the project that is already attached is a no-op.

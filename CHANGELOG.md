@@ -32,5 +32,14 @@
 - `BOOST_ROOTS`, when set, replaces the default roots (so it can restrict
   them); local backends use `BOOST_INITIALIZE_TIMEOUT_MS` (30 s) for switches.
 - Server-initiated requests and remote probe caches are bounded.
+- Cancellation during a restart or an in-flight `use_project` now prevents the
+  work from landing late; control switches are cancellable too.
+- Relayed server-initiated requests time out and report a terminal error back
+  to Boost; cancellation is routed strictly per MCP direction.
+- `tools/list` falls back to the control tools when Boost cannot answer, so
+  `use_project`/`status` remain discoverable during recovery.
+- Notifications pipelined during `initialize` are queued instead of dropped.
+- A restarted backend must negotiate the same protocol version as the session.
+- Added `BOOST_SSH_PROBE_TIMEOUT_MS` and documented the SSH startup budget.
 - Added `package.json`, metadata, CI matrix, `SECURITY.md`, `CONTRIBUTING.md`
   and unit/gateway regression tests.

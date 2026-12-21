@@ -15,11 +15,12 @@
  *   BOOST_PROJECT     absolute project path or `ssh://host/path` (wins over the state file)
  *   BOOST_STATE_DIR   where state.json lives (default ~/.mcpmux-boost)
  *   BOOST_PHP         php binary for local projects (default: auto-detect Herd/Laragon/XAMPP, then `php` on PATH)
- *   BOOST_ROOTS       extra project roots, separated by the OS path delimiter
+ *   BOOST_ROOTS       project roots separated by the OS path delimiter; replaces ~/Sites and ~/repos
  *   BOOST_ALIASES     `name=folder`, `name=ssh://host/path` pairs separated by `;` or newlines
  *   BOOST_SSH         ssh binary (default: OpenSSH on Windows, else `ssh`)
  *   BOOST_SSH_PHP     remote php command for `ssh://` projects (default: `php`)
  *   BOOST_SSH_PATH    remote PATH prepend for that php (default: none)
+ *   BOOST_SSH_PROBE_TIMEOUT_MS       timeout for the remote artisan/boost probe
  *   BOOST_INITIALIZE_TIMEOUT_MS      time to initialize a local backend (default: 30000)
  *   BOOST_SSH_INITIALIZE_TIMEOUT_MS  time to initialize an SSH backend (default: 30000)
  *   BOOST_REQUEST_TIMEOUT_MS         forwarded request timeout (default: 180000)
@@ -60,7 +61,7 @@ const CONTROL_TOOLS = [
   {
     name: 'use_project',
     description:
-      'Point Laravel Boost at another project and restart its backend. Call this before working on a project other than the current one (the active project is returned by `status`). Accepts an absolute path, a folder name under the configured roots (BOOST_ROOTS, ~/Sites or ~/repos), a worktree name such as `_wt-<name>`, or a remote project as `ssh://<host>/<absolute-path>`.',
+      'Point Laravel Boost at another project and restart its backend. Call this before working on a project other than the current one (the active project is returned by `status`). Accepts an absolute path, a folder name under the roots configured by BOOST_ROOTS (defaults: ~/Sites and ~/repos), a worktree name such as `_wt-<name>`, or a remote project as `ssh://[user@]host[:port]/<absolute-path>`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -293,6 +294,7 @@ let nextServerRequestId = 0;
 const pending = new Map();
 const clientRequests = new Map();
 const serverRequests = new Map();
+const controlRequests = new Map();
 
 function newMessageId(kind) {
   nextMessageId += 1;
@@ -456,7 +458,8 @@ function onChildMessage(msg, proc) {
     }
     clientRequests.delete(entry.clientId);
     if (msg.error) {
-      send({ jsonrpc: '2.0', id: entry.clientId, error: msg.error });
+      if (entry.onError) entry.onError(msg.error);
+      else send({ jsonrpc: '2.0', id: entry.clientId, error: msg.error });
       return;
     }
     if (!Object.hasOwn(msg, 'result')) {
@@ -492,7 +495,23 @@ function onChildMessage(msg, proc) {
     }
     nextServerRequestId += 1;
     const proxyId = `boost-gw-srv-${process.pid}-${nextServerRequestId}`;
-    serverRequests.set(proxyId, { proc, originalId: msg.id });
+    const entry = { proc, originalId: msg.id, timer: null };
+    entry.timer = setTimeout(() => {
+      if (serverRequests.get(proxyId) !== entry) return;
+      serverRequests.delete(proxyId);
+      send({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: proxyId, reason: 'The client did not answer in time.' },
+      });
+      writeChild({
+        jsonrpc: '2.0',
+        id: entry.originalId,
+        error: { code: -32000, message: 'Client did not answer the server-initiated request in time.' },
+      }, entry.proc);
+    }, REQUEST_TIMEOUT_MS);
+    entry.timer.unref?.();
+    serverRequests.set(proxyId, entry);
     send({ ...msg, id: proxyId });
     return;
   }
@@ -513,7 +532,9 @@ function failAllPending(proc, message) {
     if (!shutdown.signal.aborted) replyError(entry.clientId, -32000, message);
   }
   for (const [id, entry] of serverRequests) {
-    if (entry.proc === proc) serverRequests.delete(id);
+    if (entry.proc !== proc) continue;
+    clearTimeout(entry.timer);
+    serverRequests.delete(id);
   }
 }
 
@@ -564,6 +585,17 @@ async function ensureReadyChild() {
     if (!proc) return false;
     try {
       const result = await initializeChild(proc, initializeTimeout(target));
+      const version = backendProtocolVersion(result);
+      if (clientInitParams?.protocolVersion && version !== clientInitParams.protocolVersion) {
+        throw new Error(
+          `it speaks MCP ${version}, the session negotiated ${clientInitParams.protocolVersion}`,
+        );
+      }
+      if (child !== proc) {
+        stopChild(proc);
+        return false;
+      }
+      rememberProtocolVersion(version);
       childInfo = result.serverInfo ?? null;
       childReady = true;
       return true;
@@ -579,21 +611,35 @@ async function ensureReadyChild() {
   return childInitPromise;
 }
 
-async function forward(id, method, params, transform) {
-  if (!(await ensureReadyChild())) {
-    replyError(id, -32002, 'Laravel Boost has no ready project. Call use_project with a project path first.');
-    return;
-  }
-
-  const proc = child;
+async function forward(id, method, params, transform, { fallback, onError } = {}) {
   const internalId = newMessageId('req');
   const entry = {
-    proc,
+    proc: null,
     internal: false,
     clientId: id,
     transform,
+    onError,
     timer: null,
   };
+  // Register before awaiting a restart so a cancellation that arrives during
+  // the handshake prevents the request from ever reaching the new backend.
+  pending.set(internalId, entry);
+  clientRequests.set(id, internalId);
+
+  if (!(await ensureReadyChild())) {
+    if (pending.get(internalId) === entry) {
+      pending.delete(internalId);
+      clientRequests.delete(id);
+      if (fallback) fallback();
+      else replyError(id, -32002, 'Laravel Boost has no ready project. Call use_project with a project path first.');
+    }
+    return;
+  }
+
+  if (pending.get(internalId) !== entry) return; // cancelled while initializing
+
+  const proc = child;
+  entry.proc = proc;
   entry.timer = setTimeout(() => {
     if (pending.get(internalId) !== entry) return;
     pending.delete(internalId);
@@ -605,8 +651,6 @@ async function forward(id, method, params, transform) {
     }, proc);
     replyError(id, -32000, `${method} timed out`);
   }, REQUEST_TIMEOUT_MS);
-  pending.set(internalId, entry);
-  clientRequests.set(id, internalId);
 
   if (!writeChild({ jsonrpc: '2.0', id: internalId, method, params }, proc)) {
     pending.delete(internalId);
@@ -627,45 +671,34 @@ function cancelForward(params) {
     pending.delete(internalId);
     if (!entry) return;
     clearTimeout(entry.timer);
-    writeChild({
-      jsonrpc: '2.0',
-      method: 'notifications/cancelled',
-      params: { ...(params ?? {}), requestId: internalId },
-    }, entry.proc);
+    if (entry.proc) {
+      writeChild({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { ...(params ?? {}), requestId: internalId },
+      }, entry.proc);
+    }
     return;
   }
 
-  // The client is cancelling a server-initiated request it received through
-  // this gateway; translate the proxy id back to Boost's original id.
-  const serverRequest = serverRequests.get(clientId);
-  if (serverRequest) {
-    serverRequests.delete(clientId);
-    writeChild({
-      jsonrpc: '2.0',
-      method: 'notifications/cancelled',
-      params: { ...(params ?? {}), requestId: serverRequest.originalId },
-    }, serverRequest.proc);
+  // Control operations (use_project) are queued too; cancellation must stop
+  // the switch instead of letting it land after the client gave up.
+  const control = controlRequests.get(clientId);
+  if (control) {
+    control.cancelled = true;
+    controlRequests.delete(clientId);
+    control.cleanup?.();
   }
 }
 
-/** Translate a cancellation coming from Boost to the client-facing id. */
+/** Translate a backend cancellation of a server-initiated request. */
 function translateBackendCancellation(msg, proc) {
   const requestId = msg.params?.requestId;
   if (requestId === undefined) return null;
 
-  const forwarded = pending.get(requestId);
-  if (forwarded?.proc === proc && !forwarded.internal) {
-    pending.delete(requestId);
-    clientRequests.delete(forwarded.clientId);
-    clearTimeout(forwarded.timer);
-    return {
-      ...msg,
-      params: { ...(msg.params ?? {}), requestId: forwarded.clientId },
-    };
-  }
-
   for (const [proxyId, serverRequest] of serverRequests) {
     if (serverRequest.proc === proc && serverRequest.originalId === requestId) {
+      clearTimeout(serverRequest.timer);
       serverRequests.delete(proxyId);
       return {
         ...msg,
@@ -729,8 +762,10 @@ function queueProjectOperation(operation) {
   return result;
 }
 
-async function handleUseProject(args) {
+async function handleUseProject(args, token = { cancelled: false, cleanup: null }) {
+  if (token.cancelled) return textResult('use_project cancelled.', true);
   const project = await resolveProject(args?.project);
+  if (token.cancelled) return textResult('use_project cancelled.', true);
   if (!project?.dir) return textResult(project?.error ?? 'Project is required.', true);
 
   const { dir } = project;
@@ -743,10 +778,15 @@ async function handleUseProject(args) {
   if (!backend) {
     return textResult('Could not spawn php. Set BOOST_PHP (local) or BOOST_SSH_PHP (ssh://) to the php binary.', true);
   }
+  token.cleanup = () => stopChild(backend.proc);
 
   switchingChild = backend.proc;
   try {
     const result = await initializeChild(backend.proc, initializeTimeout(dir));
+    if (token.cancelled) {
+      stopChild(backend.proc);
+      return textResult('use_project cancelled.', true);
+    }
     const backendVersion = backendProtocolVersion(result);
     if (clientInitParams?.protocolVersion && backendVersion !== clientInitParams.protocolVersion) {
       throw new Error(`it speaks MCP ${backendVersion}, the session negotiated ${clientInitParams.protocolVersion}`);
@@ -755,8 +795,10 @@ async function handleUseProject(args) {
     attachChild(dir, backend, result.serverInfo ?? null);
   } catch (err) {
     stopChild(backend.proc);
+    if (token.cancelled) return textResult('use_project cancelled.', true);
     return textResult(`Could not switch to ${dir}: ${err.message}`, true);
   } finally {
+    token.cleanup = null;
     switchingChild = null;
   }
 
@@ -918,11 +960,11 @@ function onClientMessage(msg) {
   }
 
   if (method === 'initialize') {
-    if (pendingProjectOperations > 0) {
-      return replyError(id, -32000, 'Laravel Boost is changing projects. Retry initialize after the change completes.');
-    }
     if (initializeStarted) {
       return replyError(id, -32600, 'Already initialized.');
+    }
+    if (pendingProjectOperations > 0) {
+      return replyError(id, -32000, 'Laravel Boost is changing projects. Retry initialize after the change completes.');
     }
     initializeStarted = true;
     queueProjectOperation(() => handleInitialize(id, params)).catch((err) => replyError(id, -32603, err.message));
@@ -946,11 +988,11 @@ function onClientMessage(msg) {
     }
     // Initialize is still running: queue this request instead of answering
     // with the control-only tool list or a spurious "no project" error.
-    if (id !== undefined) {
-      clientReadyPromise
-        .then(() => handleReadyMessage(msg))
-        .catch((err) => replyError(id, -32603, err.message));
-    }
+    clientReadyPromise
+      .then(() => handleReadyMessage(msg))
+      .catch((err) => {
+        if (id !== undefined) replyError(id, -32603, err.message);
+      });
     return;
   }
 
@@ -966,7 +1008,9 @@ function handleReadyMessage(msg) {
       return;
     }
     if (id === undefined) return;
-    forward(id, method, params, withControlTools).catch((err) => replyError(id, -32603, err.message));
+    const fallback = () => reply(id, withControlTools({ tools: [] }));
+    forward(id, method, params, withControlTools, { fallback, onError: fallback })
+      .catch(() => fallback());
     return;
   }
 
@@ -974,9 +1018,12 @@ function handleReadyMessage(msg) {
     if (id === undefined) return;
     const name = params?.name;
     if (name === 'use_project') {
-      queueProjectOperation(() => handleUseProject(params?.arguments ?? {}))
+      const token = { cancelled: false, cleanup: null };
+      controlRequests.set(id, token);
+      queueProjectOperation(() => handleUseProject(params?.arguments ?? {}, token))
         .then((result) => reply(id, result))
-        .catch((err) => reply(id, textResult(`use_project failed: ${err.message}`, true)));
+        .catch((err) => reply(id, textResult(`use_project failed: ${err.message}`, true)))
+        .finally(() => controlRequests.delete(id));
       return;
     }
     if (name === 'status') {
@@ -1000,6 +1047,7 @@ function handleReadyMessage(msg) {
       log(`ignoring client response with unknown id ${JSON.stringify(id)}`);
       return;
     }
+    clearTimeout(entry.timer);
     serverRequests.delete(id);
     writeChild({ ...msg, id: entry.originalId }, entry.proc);
     return;
