@@ -162,7 +162,7 @@ shell-quoted.
 | `BOOST_SSH_PHP` | `php` | PHP executable on the remote host |
 | `BOOST_SSH_PATH` | — | Directory prepended to the remote `PATH`; a leading `$HOME` expands remotely |
 | `BOOST_INITIALIZE_TIMEOUT_MS` | `30000` | Maximum time in milliseconds to initialize a local backend |
-| `BOOST_SSH_INITIALIZE_TIMEOUT_MS` | `30000` | Maximum time in milliseconds to initialize an SSH backend |
+| `BOOST_SSH_INITIALIZE_TIMEOUT_MS` | `BOOST_INITIALIZE_TIMEOUT_MS` (`30000`) | Maximum time in milliseconds to initialize an SSH backend |
 | `BOOST_SSH_PROBE_TIMEOUT_MS` | `15000` | Maximum time for the `artisan`/`boost` probe before spawn (counts toward SSH startup) |
 | `BOOST_REQUEST_TIMEOUT_MS` | `180000` | Timeout for a forwarded Boost request; timed-out work is cancelled |
 | `BOOST_REMOTE_CACHE_MS` | `5000` | How long a remote `artisan`/`boost` probe is cached (`0` disables) |
@@ -245,7 +245,7 @@ SSH quoting and the CLI on Linux, macOS and Windows in CI.
 | `No Laravel project found` | No `artisan` in the resolved path. Pass an absolute path, or add the root to `BOOST_ROOTS`. |
 | `Ambiguous project "x"` | Several folders share the prefix or name. Use a full folder name or an absolute path; the error lists the matches. |
 | `Invalid SSH project` | Expected `ssh://[user@]host[:port]/absolute/path`. Ports and bracketed IPv6 are supported. |
-| `Could not spawn php` / `no php binary found` | Set `BOOST_PHP` (on Windows: `...\herd\bin\php84\php.exe`, not the `.bat` shim). For `ssh://` projects set `BOOST_SSH_PHP` and, if needed, `BOOST_SSH_PATH`. |
+| `Could not spawn php` | Set `BOOST_PHP` (on Windows: `...\herd\bin\php84\php.exe`, not the `.bat` shim). For `ssh://` projects set `BOOST_SSH_PHP` and, if needed, `BOOST_SSH_PATH`. |
 | Every call times out when the project is on `R:\` (an SMB share) | PHP over SMB takes ~60 s to boot `artisan`. Use `ssh://<host>/<path>` to run Boost on the machine that owns the disk. |
 | The child dies repeatedly | Run `php <project>/artisan boost:mcp` by hand and check its stderr; the gateway logs child output to its own stderr. |
 | Tools show up only after restarting the client | The client caches the tool list. The gateway emits `notifications/tools/list_changed` after a switch; clients that ignore it need a reconnect. |

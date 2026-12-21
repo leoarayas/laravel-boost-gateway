@@ -22,7 +22,7 @@
  *   BOOST_SSH_PATH    remote PATH prepend for that php (default: none)
  *   BOOST_SSH_PROBE_TIMEOUT_MS       timeout for the remote artisan/boost probe (default: 15000)
  *   BOOST_INITIALIZE_TIMEOUT_MS      time to initialize a local backend (default: 30000)
- *   BOOST_SSH_INITIALIZE_TIMEOUT_MS  time to initialize an SSH backend (default: 30000)
+ *   BOOST_SSH_INITIALIZE_TIMEOUT_MS  time to initialize an SSH backend (default: BOOST_INITIALIZE_TIMEOUT_MS, 30000)
  *   BOOST_REQUEST_TIMEOUT_MS         forwarded request timeout (default: 180000)
  *   BOOST_REMOTE_CACHE_MS            remote probe cache (default: 5000, 0 disables)
  */
@@ -455,6 +455,7 @@ function onChildMessage(msg, proc) {
   // A response has no method; checking that first avoids confusing a
   // server-initiated request with a reply that happens to reuse its id.
   const entry = msg.method === undefined ? pending.get(msg.id) : undefined;
+
   if (entry?.proc === proc) {
     pending.delete(msg.id);
     clearTimeout(entry.timer);
@@ -730,7 +731,13 @@ function cancelForward(params) {
   }
 }
 
-/** Translate a backend cancellation of a server-initiated request. */
+/**
+ * Translate a backend cancellation. A backend cancelling one of its own
+ * server-initiated requests maps to the gateway proxy id; a backend that
+ * (non-standardly) cancels an in-flight forwarded request gets a terminal
+ * error to the client instead of leaving it hanging for the full timeout.
+ * Server-request ids win on collision, since their ids are chosen by Boost.
+ */
 function translateBackendCancellation(msg, proc) {
   const requestId = msg.params?.requestId;
   if (requestId === undefined) return null;
@@ -744,6 +751,19 @@ function translateBackendCancellation(msg, proc) {
         params: { ...(msg.params ?? {}), requestId: proxyId },
       };
     }
+  }
+
+  const forwarded = pending.get(requestId);
+  if (forwarded?.proc === proc && !forwarded.internal) {
+    pending.delete(requestId);
+    clientRequests.delete(forwarded.clientId);
+    clearTimeout(forwarded.timer);
+    if (!shutdown.signal.aborted) {
+      const error = { code: -32000, message: 'Laravel Boost cancelled the request.' };
+      if (forwarded.onError) forwarded.onError(error);
+      else replyError(forwarded.clientId, error.code, error.message);
+    }
+    return null;
   }
 
   log(`ignoring cancellation for unknown backend request ${JSON.stringify(requestId)}`);
@@ -878,10 +898,10 @@ function gatewayCapabilities(backend = {}) {
 }
 
 function withControlTools(result) {
-  const source = result ?? {};
+  const source = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
   const reserved = new Set(CONTROL_TOOLS.map((tool) => tool.name));
   const tools = (Array.isArray(source.tools) ? source.tools : [])
-    .filter((tool) => tool && typeof tool === 'object' && !reserved.has(tool.name));
+    .filter((tool) => tool && typeof tool === 'object' && !Array.isArray(tool) && !reserved.has(tool.name));
   return {
     ...source,
     // Control tools belong to the gateway: reserve their names and append them
@@ -934,6 +954,7 @@ function markClientReady() {
 }
 
 async function handleInitialize(id, params) {
+  if (shutdown.signal.aborted) return;
   const version = negotiateProtocolVersion(params?.protocolVersion);
   try {
     clientInitParams = params && typeof params === 'object' && !Array.isArray(params)
@@ -944,6 +965,7 @@ async function handleInitialize(id, params) {
         clientInfo: { name: SERVER_NAME, version: VERSION },
       };
     const resolvedProject = await resolveInitialTarget();
+    if (shutdown.signal.aborted) return;
 
     if (!resolvedProject) {
       stopChild();
@@ -955,6 +977,7 @@ async function handleInitialize(id, params) {
     const backend = spawnChild(resolvedProject.dir);
     if (!backend) {
       target = null;
+      if (shutdown.signal.aborted) return;
       return reply(id, controlOnly(version, 'Could not spawn php; set BOOST_PHP or BOOST_SSH_PHP.'));
     }
 
@@ -981,6 +1004,7 @@ async function handleInitialize(id, params) {
       stopChild(backend.proc);
       target = null;
       log(`could not start Laravel Boost for ${resolvedProject.dir}: ${err.message}`);
+      if (shutdown.signal.aborted) return;
       return reply(id, controlOnly(
         version,
         `Could not start Laravel Boost for ${resolvedProject.dir}: ${err.message}. Fix the backend or call use_project with another project.`,
@@ -1059,6 +1083,7 @@ function onClientMessage(msg) {
 }
 
 function handleReadyMessage(msg) {
+  if (shutdown.signal.aborted) return;
   const { id, method, params } = msg;
 
   if (method === 'tools/list') {
@@ -1089,10 +1114,10 @@ function handleReadyMessage(msg) {
       controlRequests.set(id, token);
       queueProjectOperation(() => handleUseProject(params?.arguments ?? {}, token))
         .then((result) => {
-          if (!token.cancelled) reply(id, result);
+          if (!token.cancelled && !shutdown.signal.aborted) reply(id, result);
         })
         .catch((err) => {
-          if (!token.cancelled) reply(id, textResult(`use_project failed: ${err.message}`, true));
+          if (!token.cancelled && !shutdown.signal.aborted) reply(id, textResult(`use_project failed: ${err.message}`, true));
         })
         .finally(() => controlRequests.delete(id));
       return;
@@ -1102,10 +1127,10 @@ function handleReadyMessage(msg) {
       controlRequests.set(id, token);
       handleStatus(token)
         .then((result) => {
-          if (!token.cancelled) reply(id, result);
+          if (!token.cancelled && !shutdown.signal.aborted) reply(id, result);
         })
         .catch((err) => {
-          if (!token.cancelled) reply(id, textResult(`status failed: ${err.message}`, true));
+          if (!token.cancelled && !shutdown.signal.aborted) reply(id, textResult(`status failed: ${err.message}`, true));
         })
         .finally(() => controlRequests.delete(id));
       return;

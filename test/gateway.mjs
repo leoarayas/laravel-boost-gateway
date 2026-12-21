@@ -125,7 +125,9 @@ async function installMock() {
               held.set(msg.id, { rpc, msg });
               report({ type: 'held', id: msg.id, method: msg.method });
             } else if (process.env.MOCK_TOOLS_MALFORMED) {
-              reply(msg.id, { tools: [null] });
+              reply(msg.id, { tools: [null, [], 42, 'x'] });
+            } else if (process.env.MOCK_TOOLS_PRIMITIVE) {
+              reply(msg.id, 'boom');
             } else if (process.env.MOCK_TOOLS_ERROR) {
               replyError(msg.id, -32603, 'tools/list failed');
             } else if (process.env.MOCK_PAGINATED) {
@@ -218,7 +220,7 @@ function makeProject(t) {
 async function startGateway(t, {
   protocolVersion, requestTimeout, projectSpec, paginated, holdRestart, hungInitialize,
   restartProtocol, initTimeout, toolsError, toolsHung, holdProbe, holdInitialize,
-  malformedTools, stdinError,
+  malformedTools, primitiveTools, stdinError,
 } = {}) {
   const { project, stateDir } = makeProject(t);
   const loader = 'data:text/javascript,' + encodeURIComponent('await (' + installMock.toString() + ')()');
@@ -243,6 +245,7 @@ async function startGateway(t, {
       ...(holdProbe ? { MOCK_HOLD_PROBE: '1' } : {}),
       ...(holdInitialize ? { MOCK_HOLD_INITIALIZE: '1' } : {}),
       ...(malformedTools ? { MOCK_TOOLS_MALFORMED: '1' } : {}),
+      ...(primitiveTools ? { MOCK_TOOLS_PRIMITIVE: '1' } : {}),
       ...(stdinError ? { MOCK_STDIN_ERROR: '1' } : {}),
     },
   });
@@ -620,10 +623,29 @@ test('malformed tools/list entries do not crash the gateway', async (t) => {
   await initialize(gateway);
   const response = await gateway.call('tools/list', {});
   const names = response.result.tools.map((tool) => tool && tool.name);
-  assert.ok(names.includes('use_project'));
-  assert.ok(names.includes('status'));
+  assert.deepEqual(names.sort(), ['status', 'use_project']);
   const ping = await gateway.call('ping', {});
   assert.deepEqual(ping.result, {});
+});
+
+test('a primitive tools/list result becomes control-only without junk keys', async (t) => {
+  const gateway = await startGateway(t, { primitiveTools: true });
+  await initialize(gateway);
+  const response = await gateway.call('tools/list', {});
+  assert.deepEqual(Object.keys(response.result).sort(), ['tools']);
+  assert.deepEqual(response.result.tools.map((tool) => tool.name).sort(), ['status', 'use_project']);
+});
+
+test('backend cancellation of a forwarded request returns a terminal error', async (t) => {
+  const gateway = await startGateway(t, { requestTimeout: 2_000 });
+  await initialize(gateway);
+  const held = gateway.waitForEvent((event) => event.type === 'held');
+  const responsePromise = gateway.request(78, 'resources/read', { uri: 'boost://x' });
+  const request = await held;
+  gateway.child.send({ type: 'backendCancel', id: request.id });
+  const response = await responsePromise;
+  assert.equal(response.error.code, -32000);
+  assert.match(response.error.message, /cancelled/);
 });
 
 test('shutdown kills a backend that is still in its initial handshake', async (t) => {
@@ -692,6 +714,7 @@ test('no backend is spawned after shutdown', async (t) => {
   await exited;
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(gateway.events.filter((event) => event.type === 'spawn').length, 1);
+  assert.ok(!gateway.inbox.some((message) => message.id === 900 || message.id === 901));
 });
 
 test('a hung local initialize returns control-only within its own timeout', async (t) => {

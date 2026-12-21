@@ -67,7 +67,11 @@
   for later switches, and the release action is pinned to a commit SHA.
 - `initialize` sent as a notification (no `id`) is ignored instead of emitting
   a JSON-RPC response without an `id`.
-- Failed SSH probes are not cached, the tarball ships `test/smoke.mjs`, and
+- Failed SSH probes are not cached, the tarball ships the test suite, and
   internal example names were removed from code comments.
+- Backend cancellation of a forwarded request now returns a terminal error
+  instead of leaving the client waiting for the request timeout.
+- Tool-list filtering drops arrays and non-object results; work queued after
+  shutdown no longer runs or replies; docs and action pins are consistent.
 - Added `package.json`, metadata, CI matrix, `SECURITY.md`, `CONTRIBUTING.md`
   and unit/gateway regression tests.

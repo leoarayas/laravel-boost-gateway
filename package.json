@@ -16,7 +16,7 @@
     "SECURITY.md",
     "CONTRIBUTING.md",
     "CHANGELOG.md",
-    "test/smoke.mjs"
+    "test/"
   ],
   "scripts": {
     "test": "node --test test/ssh.mjs test/unit.mjs test/gateway.mjs",
