@@ -268,7 +268,7 @@ async function cachedRemoteInfo(remote, signal = null) {
     ? AbortSignal.any([shutdown.signal, signal])
     : (signal ?? shutdown.signal);
   const info = await remoteProjectInfo(remote, { signal: effective });
-  if (effective.aborted) return info;
+  if (effective.aborted || !info.reachable) return info;
   if (remoteInfoCache.size >= 100) {
     remoteInfoCache.delete(remoteInfoCache.keys().next().value);
   }
@@ -1012,6 +1012,7 @@ function onClientMessage(msg) {
   }
 
   if (method === 'initialize') {
+    if (id === undefined) return; // a notification is not a request
     if (initializeStarted) {
       return replyError(id, -32600, 'Already initialized.');
     }

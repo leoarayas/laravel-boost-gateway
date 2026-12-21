@@ -640,6 +640,19 @@ test('shutdown kills a backend that is still in its initial handshake', async (t
   assert.ok(gateway.events.some((event) => event.type === 'kill'));
 });
 
+test('initialize sent as a notification produces no response frame', async (t) => {
+  const gateway = await startGateway(t);
+  gateway.notify('initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'gateway-test', version: '1' },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(gateway.inbox.length, 0);
+  const init = await initialize(gateway);
+  assert.ok(init.result.serverInfo);
+});
+
 test('stdin errors shut down cleanly instead of crashing', async (t) => {
   const gateway = await startGateway(t, { stdinError: true });
   const [code, signal] = await once(gateway.child, 'exit');

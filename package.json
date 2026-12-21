@@ -15,7 +15,8 @@
     "LICENSE",
     "SECURITY.md",
     "CONTRIBUTING.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "test/smoke.mjs"
   ],
   "scripts": {
     "test": "node --test test/ssh.mjs test/unit.mjs test/gateway.mjs",

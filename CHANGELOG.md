@@ -65,5 +65,9 @@
 - `stdin` errors shut down cleanly instead of crashing the process.
 - `initialize` without a params object still pins the session protocol version
   for later switches, and the release action is pinned to a commit SHA.
+- `initialize` sent as a notification (no `id`) is ignored instead of emitting
+  a JSON-RPC response without an `id`.
+- Failed SSH probes are not cached, the tarball ships `test/smoke.mjs`, and
+  internal example names were removed from code comments.
 - Added `package.json`, metadata, CI matrix, `SECURITY.md`, `CONTRIBUTING.md`
   and unit/gateway regression tests.
