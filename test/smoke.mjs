@@ -102,13 +102,15 @@ try {
   check('status: artisan present', statusPayload.artisan === true);
 
   const info = await call('application-info', {});
-  check('application-info answers', !info.result?.isError, text(info).slice(0, 120));
+  check('application-info answers', Boolean(info.result) && !info.result.isError, text(info).slice(0, 120));
 
   if (otherProject) {
     const switched = await call('use_project', { project: asProject(otherProject) });
     check('use_project', !switched.result?.isError, text(switched));
     const after = JSON.parse(text(await call('status', {})));
     check('status follows the switch', after.project === asProject(otherProject), after.project);
+    const switchedInfo = await call('application-info', {});
+    check('application-info answers after switch', Boolean(switchedInfo.result) && !switchedInfo.result.isError, text(switchedInfo).slice(0, 120));
   }
 
   const bad = await call('use_project', { project: '__definitely_not_a_project__' });

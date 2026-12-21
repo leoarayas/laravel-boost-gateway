@@ -58,32 +58,32 @@ const aliases = () =>
       .filter(([name, value]) => name && value),
   );
 
-function resolveProject(input) {
+async function resolveProject(input) {
   const trimmed = input.trim().replace(/^"|"$/g, '');
   const raw = aliases()[trimmed.toLowerCase()] ?? trimmed;
 
   const remote = parseRemote(raw);
   if (remote) {
-    const info = remoteProjectInfo(remote);
-    if (info.artisan) return remote.shorthand;
+    const info = await remoteProjectInfo(remote);
+    if (info.artisan) return { dir: remote.shorthand, boostInstalled: info.boost };
     console.error(`ssh project ${remote.shorthand} is not usable: ${info.reachable ? 'no artisan there' : 'ssh failed'}`);
     process.exit(1);
   }
 
   const expanded = raw.startsWith('~') ? join(homedir(), raw.slice(1)) : raw;
-  if (isAbsolute(expanded) && isProject(expanded)) return resolve(expanded);
+  if (isAbsolute(expanded) && isProject(expanded)) return { dir: resolve(expanded) };
 
   const all = projects();
   const exact = all.filter((p) => p.name === expanded);
-  if (exact.length === 1) return exact[0].dir;
+  if (exact.length === 1) return { dir: exact[0].dir };
 
   for (const prefix of [expanded, `_wt-${expanded}`, `wt-${expanded}`]) {
     const match = all.filter((p) => p.name === prefix);
-    if (match.length === 1) return match[0].dir;
+    if (match.length === 1) return { dir: match[0].dir };
   }
 
   const partial = all.filter((p) => p.name.startsWith(expanded));
-  if (partial.length === 1) return partial[0].dir;
+  if (partial.length === 1) return { dir: partial[0].dir };
   if (partial.length > 1) {
     console.error(`ambiguous "${input}": ${partial.map((p) => p.name).join(', ')}`);
     process.exit(1);
@@ -116,7 +116,7 @@ if (command === 'list') {
     console.log(`${mark} ${project.name.padEnd(34)} ${project.boost ? 'boost' : '     '}  ${project.dir}`);
   }
   for (const { name, remote } of remoteAliases()) {
-    const info = remoteProjectInfo(remote, { withBoost: true });
+    const info = await remoteProjectInfo(remote);
     const mark = remote.shorthand === current ? '*' : ' ';
     const status = info.artisan ? (info.boost ? 'boost' : '     ') : '  ?? ';
     console.log(`${mark} ${name.padEnd(34)} ${status}  ${remote.shorthand}  (ssh ${remote.host})`);
@@ -126,16 +126,12 @@ if (command === 'list') {
     console.error('usage: node boost.mjs use <project>');
     process.exit(1);
   }
-  const dir = resolveProject(args[0]);
+  const { dir, boostInstalled } = await resolveProject(args[0]);
   mkdirSync(STATE_DIR, { recursive: true });
   writeFileSync(STATE_FILE, `${JSON.stringify({ project: dir, updatedAt: new Date().toISOString() }, null, 2)}\n`);
   const remote = parseRemote(dir);
   console.log(`boost -> ${dir}${remote ? `  (ssh ${remote.host})` : ''}`);
-  if (remote) {
-    if (!remoteProjectInfo(remote, { withBoost: true }).boost) {
-      console.log('  (laravel/boost no está en vendor: el MCP arrancará sin tools)');
-    }
-  } else if (!hasBoost(dir)) {
+  if (!(boostInstalled ?? hasBoost(dir))) {
     console.log('  (laravel/boost no está en vendor: el MCP arrancará sin tools)');
   }
   console.log('  el gateway en McpMux toma el cambio cuando el agente llame use_project o al reconectar');
@@ -146,7 +142,7 @@ if (command === 'list') {
   if (dir) {
     const remote = parseRemote(dir);
     if (remote) {
-      const info = remoteProjectInfo(remote, { withBoost: true });
+      const info = await remoteProjectInfo(remote);
       console.log(`ssh:     ${remote.host}${info.reachable ? '' : ' (sin respuesta)'}`);
       console.log(`artisan: ${info.artisan ? 'ok' : 'falta'}`);
       console.log(`boost:   ${info.boost ? 'ok' : 'falta (vendor/laravel/boost)'}`);

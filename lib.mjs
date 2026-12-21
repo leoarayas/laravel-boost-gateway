@@ -9,10 +9,11 @@
  *
  * Shared by index.mjs (the MCP proxy) and boost.mjs (the pointer CLI).
  */
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
 const REMOTE_PATTERN = /^ssh:\/\/([^/\s]+)(\/\S*)$/;
+const HOST_PATTERN = /^(?:\w[\w.-]*@)?(?:\w[\w.-]*|[\da-f:]+:[\da-f:.]*(?:%[\w.-]+)?)$/i;
 
 /** `ssh://alfred/repos/arven-app/` -> `{ host, dir, shorthand }`, or null. */
 export function parseRemote(spec) {
@@ -20,6 +21,7 @@ export function parseRemote(spec) {
   const match = spec.trim().match(REMOTE_PATTERN);
   if (!match) return null;
   const host = match[1];
+  if (!HOST_PATTERN.test(host)) return null;
   const dir = match[2].replace(/\/+$/, '') || '/';
   return { host, dir, shorthand: `ssh://${host}${dir}` };
 }
@@ -38,32 +40,32 @@ export function sshBinary() {
 }
 
 export function sshArgs(host, remoteCommand) {
-  return ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-T', host, remoteCommand];
+  return ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-T', '--', host, remoteCommand];
 }
 
-/** Runs a shell snippet on the remote host. Never throws; reports the exit status. */
-export function runRemote(host, remoteCommand, timeout = 15_000) {
-  const result = spawnSync(sshBinary(), sshArgs(host, remoteCommand), {
-    encoding: 'utf8',
-    timeout,
-    windowsHide: true,
+/** Runs a shell snippet on the remote host without blocking the gateway. */
+function runRemote(host, remoteCommand, signal) {
+  return new Promise((resolve) => {
+    execFile(sshBinary(), sshArgs(host, remoteCommand), {
+      encoding: 'utf8',
+      timeout: 15_000,
+      signal,
+      windowsHide: true,
+    }, (error, stdout, stderr) => {
+      resolve({ ok: !error, stdout, stderr: stderr.trim() || error?.message || '' });
+    });
   });
-  return {
-    ok: result.status === 0,
-    status: result.status,
-    stdout: (result.stdout ?? '').trim(),
-    stderr: (result.stderr ?? '').trim(),
-  };
 }
 
-/** Ask the remote host whether the folder is a Laravel app (and has Boost). */
-export function remoteProjectInfo(remote, { withBoost = false } = {}) {
-  const checks = [`test -f ${shellQuote(`${remote.dir}/artisan`)} && echo artisan`];
-  if (withBoost) checks.push(`test -d ${shellQuote(`${remote.dir}/vendor/laravel/boost`)} && echo boost`);
-  const result = runRemote(remote.host, `${checks.join('; ')}; true`);
-  const lines = result.stdout.split(/\s+/).filter(Boolean);
+/** Ask the remote host whether the folder is a Laravel app and has Boost. */
+export async function remoteProjectInfo(remote, { signal } = {}) {
+  const artisan = shellQuote(`${remote.dir}/artisan`);
+  const boost = shellQuote(`${remote.dir}/vendor/laravel/boost`);
+  const command = `test -f ${artisan} && echo artisan; test -d ${boost} && echo boost; true`;
+  const result = await runRemote(remote.host, command, signal);
+  const lines = result.ok ? result.stdout.split(/\r?\n/) : [];
   return {
-    reachable: result.status === 0,
+    reachable: result.ok,
     artisan: lines.includes('artisan'),
     boost: lines.includes('boost'),
     stderr: result.stderr,

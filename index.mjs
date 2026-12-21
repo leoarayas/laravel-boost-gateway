@@ -19,6 +19,7 @@
  *   BOOST_SSH         ssh binary (default: OpenSSH on Windows, else `ssh`)
  *   BOOST_SSH_PHP     remote php command for `ssh://` projects (default: `php`)
  *   BOOST_SSH_PATH    remote PATH prepend for that php (default: `$HOME/.local/share/lerd/bin`)
+ *   BOOST_SSH_INITIALIZE_TIMEOUT_MS  time to initialize an SSH backend during a switch
  */
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -32,6 +33,10 @@ const STATE_DIR = process.env.BOOST_STATE_DIR || join(homedir(), '.mcpmux-boost'
 const STATE_FILE = join(STATE_DIR, 'state.json');
 const INIT_ID = 'boost-gateway-initialize';
 const REQUEST_TIMEOUT_MS = 180_000;
+const configuredSshTimeout = Number(process.env.BOOST_SSH_INITIALIZE_TIMEOUT_MS);
+const SSH_INITIALIZE_TIMEOUT_MS = Number.isInteger(configuredSshTimeout) && configuredSshTimeout > 0
+  && configuredSshTimeout <= 2_147_483_647 ? configuredSshTimeout : 30_000;
+const shutdown = new AbortController();
 
 const CONTROL_TOOLS = [
   {
@@ -167,15 +172,15 @@ function isProject(dir) {
 }
 
 /** Resolve an absolute path, folder name, worktree name, alias, unique prefix, or ssh://host/path. */
-function resolveProject(input) {
+async function resolveProject(input) {
   if (!input || typeof input !== 'string') return null;
   const trimmed = input.trim().replace(/^"|"$/g, '');
   const raw = projectAliases()[trimmed.toLowerCase()] ?? trimmed;
 
   const remote = parseRemote(raw);
   if (remote) {
-    const info = remoteProjectInfo(remote);
-    if (info.artisan) return remote.shorthand;
+    const info = await remoteProjectInfo(remote, { signal: shutdown.signal });
+    if (info.artisan) return { dir: remote.shorthand, boostInstalled: info.boost };
     log(
       `ssh project ${remote.shorthand} is not usable: ${info.reachable ? 'no artisan there' : `ssh failed${info.stderr ? ` (${info.stderr})` : ''}`}`,
     );
@@ -184,20 +189,20 @@ function resolveProject(input) {
 
   const expanded = raw.startsWith('~') ? join(homedir(), raw.slice(1)) : raw;
 
-  if (isAbsolute(expanded) && isProject(expanded)) return resolve(expanded);
+  if (isAbsolute(expanded) && isProject(expanded)) return { dir: resolve(expanded) };
 
   for (const root of projectRoots()) {
     const direct = [expanded, `_wt-${expanded}`, `wt-${expanded}`];
     for (const name of direct) {
       const candidate = join(root, name);
-      if (isProject(candidate)) return resolve(candidate);
+      if (isProject(candidate)) return { dir: resolve(candidate) };
     }
     try {
       const matches = readdirSync(root)
         .filter((name) => name.startsWith(expanded))
         .map((name) => join(root, name))
         .filter(isProject);
-      if (matches.length === 1) return resolve(matches[0]);
+      if (matches.length === 1) return { dir: resolve(matches[0]) };
       if (matches.length > 1) {
         log(`ambiguous project "${expanded}": ${matches.map((m) => m.split(/[\\/]/).pop()).join(', ')}`);
         return null;
@@ -221,14 +226,14 @@ let clientInitParams = null;
 let childInfo = null;
 const pending = new Map();
 
-function childAlive() {
-  return Boolean(child && child.exitCode === null && !child.killed);
+function childAlive(proc = child) {
+  return Boolean(proc && proc.exitCode === null && proc.signalCode === null && !proc.killed);
 }
 
-function writeChild(payload) {
-  if (!childAlive()) return false;
+function writeChild(payload, proc = child) {
+  if (!childAlive(proc)) return false;
   try {
-    child.stdin.write(`${JSON.stringify(payload)}\n`);
+    proc.stdin.write(`${JSON.stringify(payload)}\n`);
     return true;
   } catch (err) {
     log(`could not write to boost: ${err.message}`);
@@ -236,54 +241,57 @@ function writeChild(payload) {
   }
 }
 
-function stopChild() {
-  if (!child) return;
-  const dying = child;
-  child = null;
-  childReady = false;
-  for (const [id, entry] of pending) {
-    if (entry.internal) {
-      clearTimeout(entry.timer);
-      pending.delete(id);
-    }
+function stopChild(proc = child) {
+  if (!proc) return;
+  if (proc === child) {
+    child = null;
+    childReady = false;
   }
-  try {
-    dying.kill();
-  } catch {
-    /* already gone */
-  }
+  failAllPending(proc, 'Laravel Boost backend was stopped.');
+  proc.kill();
+}
+
+function attachChild(dir, { proc, php }, info = null) {
+  stopChild();
+  target = dir;
+  child = proc;
+  phpPath = php;
+  childInfo = info;
+  childReady = info !== null;
 }
 
 function startChild(dir) {
-  stopChild();
-  target = dir;
-  childInfo = null;
+  const backend = spawnChild(dir);
+  if (!backend) return false;
+  attachChild(dir, backend);
+  return true;
+}
 
+function spawnChild(dir) {
   const remote = parseRemote(dir);
   let spawned;
+  let php;
 
   if (remote) {
-    phpPath = process.env.BOOST_SSH_PHP || 'php';
-    log(`spawning boost over ssh for ${remote.shorthand} using ${phpPath}`);
+    php = process.env.BOOST_SSH_PHP || 'php';
+    log(`spawning boost over ssh for ${remote.shorthand} using ${php}`);
     spawned = spawn(sshBinary(), sshArgs(remote.host, remoteBoostCommand(remote.dir)), {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
   } else {
-    phpPath = detectPhp(dir);
-    if (!phpPath) {
+    php = detectPhp(dir);
+    if (!php) {
       log('no php binary found; set BOOST_PHP');
       return false;
     }
-    log(`spawning boost for ${dir} using ${phpPath}`);
-    spawned = spawn(phpPath, [join(dir, 'artisan'), 'boost:mcp'], {
+    log(`spawning boost for ${dir} using ${php}`);
+    spawned = spawn(php, [join(dir, 'artisan'), 'boost:mcp'], {
       cwd: dir,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
   }
-
-  child = spawned;
 
   let stdoutBuffer = '';
   spawned.stdout.setEncoding('utf8');
@@ -293,29 +301,31 @@ function startChild(dir) {
   spawned.stderr.setEncoding('utf8');
   spawned.stderr.on('data', (chunk) => process.stderr.write(chunk));
 
-  // These handlers fire asynchronously: by the time an old child reports its
-  // exit, `child` may already point at the replacement. Only the current child
-  // may clear state or fail pending requests.
+  spawned.stdin.on('error', (err) => {
+    failAllPending(spawned, `Could not write to Laravel Boost: ${err.message}`);
+  });
   spawned.on('error', (err) => {
     log(`child error: ${err.message}`);
-    if (child !== spawned) return;
-    failAllPending(`Laravel Boost failed to start: ${err.message}`);
+    if (child === spawned) {
+      child = null;
+      childReady = false;
+    }
+    failAllPending(spawned, `Laravel Boost failed to start: ${err.message}`);
   });
 
   spawned.on('exit', (code, signal) => {
     log(`boost child exited (code=${code}, signal=${signal})`);
-    if (child !== spawned) return;
-    childReady = false;
-    child = null;
-    failAllPending('Laravel Boost backend exited; the next call restarts it.');
+    if (child === spawned) {
+      child = null;
+      childReady = false;
+    }
+    failAllPending(spawned, 'Laravel Boost backend exited.');
   });
 
-  return true;
+  return { proc: spawned, php };
 }
 
 function onChildData(chunk, buffer, proc) {
-  // Data from a replaced child must not mix with the current one's buffer.
-  if (child !== proc) return '';
   let pendingBuffer = buffer + chunk;
   let index;
   while ((index = pendingBuffer.indexOf('\n')) !== -1) {
@@ -329,18 +339,19 @@ function onChildData(chunk, buffer, proc) {
       log(`non-JSON line from boost: ${line.slice(0, 200)}`);
       continue;
     }
-    onChildMessage(msg);
+    onChildMessage(msg, proc);
   }
   return pendingBuffer;
 }
 
-function onChildMessage(msg) {
-  if (msg.id !== undefined && pending.has(msg.id)) {
-    const entry = pending.get(msg.id);
+function onChildMessage(msg, proc) {
+  if (!msg || typeof msg !== 'object') return;
+  const entry = pending.get(msg.id);
+  if (entry?.proc === proc) {
     pending.delete(msg.id);
     clearTimeout(entry.timer);
     if (entry.internal) {
-      if (entry.resolve) entry.resolve(msg);
+      entry.resolve(msg);
       return;
     }
     if (msg.error) {
@@ -352,39 +363,22 @@ function onChildMessage(msg) {
   }
 
   // Server-initiated notification (tools/list_changed, progress, logs...).
-  if (msg.id === undefined) {
+  if (msg.id === undefined && child === proc) {
     send(msg);
   }
 }
 
-function failAllPending(message) {
-  for (const [, entry] of pending) {
+function failAllPending(proc, message) {
+  for (const [id, entry] of pending) {
+    if (entry.proc !== proc) continue;
     clearTimeout(entry.timer);
-    if (!entry.internal) replyError(entry.clientId, -32000, message);
+    pending.delete(id);
+    if (entry.internal) {
+      entry.reject(new Error(message));
+    } else if (!shutdown.signal.aborted) {
+      replyError(entry.clientId, -32000, message);
+    }
   }
-  pending.clear();
-}
-
-function requestChild(method, params, { transform, internalId } = {}) {
-  if (!childAlive()) {
-    if (!target || !startChild(target)) return null;
-  }
-  const id = internalId ?? `boost-gateway-${Math.random().toString(36).slice(2, 10)}`;
-  return new Promise((resolvePromise, rejectPromise) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      rejectPromise(new Error(`${method} timed out after ${REQUEST_TIMEOUT_MS}ms`));
-    }, REQUEST_TIMEOUT_MS);
-    pending.set(id, {
-      internal: Boolean(internalId),
-      clientId: id,
-      transform,
-      timer,
-      resolve: resolvePromise,
-      reject: rejectPromise,
-    });
-    writeChild({ jsonrpc: '2.0', id, method, params });
-  });
 }
 
 function forward(id, method, params, transform) {
@@ -394,6 +388,7 @@ function forward(id, method, params, transform) {
   }
   const internalId = `boost-gateway-fwd-${id}`;
   pending.set(internalId, {
+    proc: child,
     internal: false,
     clientId: id,
     transform,
@@ -405,18 +400,27 @@ function forward(id, method, params, transform) {
   writeChild({ jsonrpc: '2.0', id: internalId, method, params });
 }
 
-async function initializeChild() {
+async function initializeChild(proc, timeout) {
   const params = clientInitParams ?? {
     protocolVersion: '2025-06-18',
     capabilities: {},
     clientInfo: { name: SERVER_NAME, version: VERSION },
   };
-  const response = await requestChild('initialize', params, { internalId: INIT_ID });
-  if (response?.error) throw new Error(response.error.message ?? 'initialize failed');
-  childInfo = response?.result?.serverInfo ?? null;
-  childReady = true;
-  writeChild({ jsonrpc: '2.0', method: 'notifications/initialized' });
-  return response?.result;
+  const response = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(INIT_ID);
+      reject(new Error(`initialize timed out after ${timeout}ms`));
+    }, timeout);
+    pending.set(INIT_ID, { proc, internal: true, timer, resolve, reject });
+    if (!writeChild({ jsonrpc: '2.0', id: INIT_ID, method: 'initialize', params }, proc)) {
+      failAllPending(proc, 'Could not send initialize to Laravel Boost.');
+    }
+  });
+  if (response.error || !response.result?.serverInfo) {
+    throw new Error(response.error?.message ?? 'Invalid initialize response from Laravel Boost.');
+  }
+  writeChild({ jsonrpc: '2.0', method: 'notifications/initialized' }, proc);
+  return response.result.serverInfo;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,37 +431,30 @@ function textResult(text, isError = false) {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
 }
 
-function boostInstalledAt(spec) {
-  if (!spec) return false;
-  const remote = parseRemote(spec);
-  if (remote) return remoteProjectInfo(remote, { withBoost: true }).boost;
-  return existsSync(join(spec, 'vendor', 'laravel', 'boost'));
-}
-
 async function statusPayload() {
-  const remote = parseRemote(target);
-  if (remote) {
-    const info = remoteProjectInfo(remote, { withBoost: true });
-    return {
-      project: target,
-      remote: remote.host,
-      artisan: info.artisan,
-      boostInstalled: info.boost,
-      php: `${phpPath ?? process.env.BOOST_SSH_PHP ?? 'php'} over ssh ${remote.host}`,
-      backendAlive: childAlive(),
-      backendReady: childReady,
-      server: childInfo,
-    };
-  }
-
-  return {
-    project: target,
-    artisan: target ? existsSync(join(target, 'artisan')) : false,
-    boostInstalled: boostInstalledAt(target),
-    php: phpPath ?? detectPhp(target),
+  const project = target;
+  const remote = parseRemote(project);
+  const status = {
+    project,
+    php: phpPath ?? (remote ? process.env.BOOST_SSH_PHP || 'php' : detectPhp(project)),
     backendAlive: childAlive(),
     backendReady: childReady,
     server: childInfo,
+  };
+  if (remote) {
+    const info = await remoteProjectInfo(remote, { signal: shutdown.signal });
+    return {
+      ...status,
+      remote: remote.host,
+      php: `${status.php} over ssh ${remote.host}`,
+      artisan: info.artisan,
+      boostInstalled: info.boost,
+    };
+  }
+  return {
+    ...status,
+    artisan: Boolean(project && existsSync(join(project, 'artisan'))),
+    boostInstalled: Boolean(project && existsSync(join(project, 'vendor', 'laravel', 'boost'))),
   };
 }
 
@@ -465,37 +462,54 @@ async function handleStatus() {
   return textResult(JSON.stringify(await statusPayload(), null, 2));
 }
 
+let projectOperation = Promise.resolve();
+let pendingProjectOperations = 0;
+let switchingChild = null;
+
+function queueProjectOperation(operation) {
+  // Keep project changes in request order without blocking other MCP requests.
+  pendingProjectOperations += 1;
+  const result = projectOperation.then(operation).finally(() => { pendingProjectOperations -= 1; });
+  projectOperation = result.catch(() => {});
+  return result;
+}
+
 async function handleUseProject(args) {
-  const resolvedProject = resolveProject(args?.project);
-  if (!resolvedProject) {
+  const project = await resolveProject(args?.project);
+  if (!project) {
     return textResult(
       `No Laravel project found for "${args?.project ?? ''}". Tried absolute paths, ~/Sites, ~/repos, ssh://host/path, and _wt-/wt- prefixes.`,
       true,
     );
   }
 
+  const { dir } = project;
   const previous = target;
-  if (!startChild(resolvedProject)) {
+  const backend = spawnChild(dir);
+  if (!backend) {
     return textResult('Could not spawn php. Set BOOST_PHP (local) or BOOST_SSH_PHP (ssh://) to the php binary.', true);
   }
 
+  let serverInfo;
+  switchingChild = backend.proc;
   try {
-    await initializeChild();
+    const timeout = parseRemote(dir) ? SSH_INITIALIZE_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
+    serverInfo = await initializeChild(backend.proc, timeout);
   } catch (err) {
-    return textResult(
-      `Switched to ${resolvedProject} but the Boost backend did not answer: ${err.message}`,
-      true,
-    );
+    stopChild(backend.proc);
+    return textResult(`Could not switch to ${dir}: ${err.message}`, true);
+  } finally {
+    switchingChild = null;
   }
 
-  writeState(resolvedProject);
-  // Lets the client (and any hub in between) re-list: on a cold start the
-  // child's tools only exist once a project has been attached.
+  attachChild(dir, backend, serverInfo);
+  writeState(dir);
+  // The next tools/list request should go to the newly initialized backend.
   send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
-  const boostInstalled = boostInstalledAt(resolvedProject);
+  const boostInstalled = project.boostInstalled ?? existsSync(join(dir, 'vendor', 'laravel', 'boost'));
   const notes = [
-    `Laravel Boost now targets ${resolvedProject}`,
-    previous && previous !== resolvedProject ? `(was ${previous})` : '',
+    `Laravel Boost now targets ${dir}`,
+    previous && previous !== dir ? `(was ${previous})` : '',
     boostInstalled ? '' : 'warning: vendor/laravel/boost is not installed in that project',
   ].filter(Boolean);
   return textResult(notes.join(' '));
@@ -505,12 +519,12 @@ async function handleUseProject(args) {
 // client messages
 // ---------------------------------------------------------------------------
 
-function resolveInitialTarget() {
+async function resolveInitialTarget() {
   const envProject = process.env.BOOST_PROJECT;
   const stored = readState();
   for (const candidate of [envProject, stored]) {
-    const resolvedProject = resolveProject(candidate);
-    if (resolvedProject) return resolvedProject;
+    const project = await resolveProject(candidate);
+    if (project) return project.dir;
   }
   return null;
 }
@@ -530,39 +544,47 @@ function instructionsFor(result) {
   return `${base}This Laravel Boost gateway is ${where}. Before inspecting a different project, call use_project with its path, folder name, or ssh://host/path; the tool set stays the same, only the app behind it changes.`;
 }
 
+async function handleInitialize(id, params) {
+  clientInitParams = params ?? null;
+  const resolvedProject = await resolveInitialTarget();
+  if (!resolvedProject) {
+    log('no project attached; serving control tools only');
+    target = null;
+    return reply(id, {
+      protocolVersion: params?.protocolVersion ?? '2025-06-18',
+      capabilities: { tools: { listChanged: true } },
+      serverInfo: { name: 'Laravel Boost', version: VERSION },
+      instructions: instructionsFor(null),
+    });
+  }
+  if (!startChild(resolvedProject)) {
+    return reply(id, {
+      protocolVersion: params?.protocolVersion ?? '2025-06-18',
+      capabilities: { tools: { listChanged: true } },
+      serverInfo: { name: 'Laravel Boost', version: VERSION },
+      instructions: instructionsFor(null),
+    });
+  }
+  return forward(id, 'initialize', params, (result) => {
+    childInfo = result?.serverInfo ?? childInfo;
+    childReady = true;
+    return {
+      ...result,
+      instructions: instructionsFor(result),
+    };
+  });
+}
+
 function onClientMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
 
   if (method === 'initialize') {
-    clientInitParams = params ?? null;
-    const resolvedProject = resolveInitialTarget();
-    if (!resolvedProject) {
-      log('no project attached; serving control tools only');
-      target = null;
-      return reply(id, {
-        protocolVersion: params?.protocolVersion ?? '2025-06-18',
-        capabilities: { tools: { listChanged: true } },
-        serverInfo: { name: 'Laravel Boost', version: VERSION },
-        instructions: instructionsFor(null),
-      });
+    if (pendingProjectOperations > 0) {
+      return replyError(id, -32000, 'Laravel Boost is changing projects. Retry initialize after the change completes.');
     }
-    if (!startChild(resolvedProject)) {
-      return reply(id, {
-        protocolVersion: params?.protocolVersion ?? '2025-06-18',
-        capabilities: { tools: { listChanged: true } },
-        serverInfo: { name: 'Laravel Boost', version: VERSION },
-        instructions: instructionsFor(null),
-      });
-    }
-    return forward(id, method, params, (result) => {
-      childInfo = result?.serverInfo ?? childInfo;
-      childReady = true;
-      return {
-        ...result,
-        instructions: instructionsFor(result),
-      };
-    });
+    queueProjectOperation(() => handleInitialize(id, params)).catch((err) => replyError(id, -32603, err.message));
+    return undefined;
   }
 
   if (method === 'notifications/initialized') {
@@ -584,7 +606,7 @@ function onClientMessage(msg) {
   if (method === 'tools/call') {
     const name = params?.name;
     if (name === 'use_project') {
-      handleUseProject(params?.arguments ?? {})
+      queueProjectOperation(() => handleUseProject(params?.arguments ?? {}))
         .then((result) => reply(id, result))
         .catch((err) => reply(id, textResult(`use_project failed: ${err.message}`, true)));
       return undefined;
@@ -636,16 +658,19 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
-process.stdin.on('end', () => {
+function stopGateway() {
+  if (shutdown.signal.aborted) return;
+  shutdown.abort();
+  stopChild(switchingChild);
   stopChild();
+}
+
+function exitGateway() {
+  stopGateway();
   process.exit(0);
-});
-process.on('SIGTERM', () => {
-  stopChild();
-  process.exit(0);
-});
-process.on('SIGINT', () => {
-  stopChild();
-  process.exit(0);
-});
-process.on('exit', stopChild);
+}
+
+process.stdin.on('end', exitGateway);
+process.on('SIGTERM', exitGateway);
+process.on('SIGINT', exitGateway);
+process.on('exit', stopGateway);

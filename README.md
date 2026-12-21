@@ -85,7 +85,7 @@ or through an alias, which is what the hub entry normally uses:
 BOOST_ALIASES=folvia=sii-facturacion;arven=ssh://alfred/repos/arven-app
 ```
 
-The gateway then spawns `ssh -o BatchMode=yes -T <host> "cd '<path>' && export PATH=\"$HOME/.local/share/lerd/bin:$PATH\" && php artisan boost:mcp"` instead of a local `php`, and checks `artisan`/`vendor/laravel/boost` on the remote host the same way.
+The gateway then spawns `ssh -o BatchMode=yes -o ConnectTimeout=10 -T -- <host> "cd '<path>' && export PATH=\"$HOME/.local/share/lerd/bin:$PATH\" && php artisan boost:mcp"` instead of a local `php`, and checks `artisan`/`vendor/laravel/boost` on the remote host the same way.
 
 Use it whenever the code lives on another machine **or on a network share**: on Windows, a PHP process reading a Laravel app over SMB takes about **60 s just to answer `initialize`** (and ~70 s more for `application-info`), because every `stat` crosses the network. Over SSH to the host that owns the disk the same calls take 2-4 s. `ssh://` avoids the share entirely; the local path still works for projects on `C:\`.
 
@@ -100,9 +100,12 @@ Use it whenever the code lives on another machine **or on a network share**: on 
 | `BOOST_ALIASES` | — | `name=folder`, `name=ssh://host/path` pairs separated by `;` or newlines |
 | `BOOST_SSH` | OpenSSH on Windows, else `ssh` | `ssh` binary used for `ssh://` projects |
 | `BOOST_SSH_PHP` | `php` | PHP command on the remote host |
+| `BOOST_SSH_INITIALIZE_TIMEOUT_MS` | `30000` | Maximum time in milliseconds to initialize an SSH backend during a switch |
 | `BOOST_SSH_PATH` | `$HOME/.local/share/lerd/bin` | Directory prepended to the remote `PATH` so `php` is found without a login shell (empty string disables it) |
 
 ## Behaviour notes
+
+- Wait for `use_project` to reply before calling a Boost tool for the new project. The gateway keeps the current backend available while it initializes the replacement. SSH backends have 30 seconds to answer initialization during a switch.
 
 - **Stable tool names.** Switching projects swaps the backend, not the tool list, so prompts and permissions keep working.
 - **Self-healing.** If the Boost child dies (a known flakiness when Boost runs behind MCP hubs, [laravel/boost#795](https://github.com/laravel/boost/issues/795)), the next call restarts it instead of leaving the client with a dead server.
@@ -150,6 +153,7 @@ The smoke test spawns the gateway with a throwaway state dir, so it never touche
 node --check lib.mjs
 node --check index.mjs
 node --check boost.mjs
+node --test test/ssh.mjs
 node test/smoke.mjs <project|ssh://host/path> [other-project]
 ```
 
