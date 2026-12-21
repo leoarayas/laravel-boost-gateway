@@ -135,6 +135,7 @@ async function installMock() {
       kill: () => {
         if (rpc.exitCode !== null) return;
         rpc.exitCode = 3;
+        report({ type: 'kill' });
         rpc.emit('exit', 3, null);
       },
     };
@@ -318,6 +319,7 @@ test('restart after a child crash re-initializes the backend before forwarding',
 
   const before = gateway.events.length;
   gateway.child.send({ type: 'kill' });
+  await gateway.waitForEvent((event) => event.type === 'kill');
   const restarted = await gateway.call('tools/list', {});
   assert.ok(restarted.result.tools.some((tool) => tool.name === 'application-info'));
   const afterKill = gateway.events.slice(before);
@@ -335,6 +337,7 @@ test('concurrent requests after a crash share one restart handshake', async (t) 
 
   const before = gateway.events.length;
   gateway.child.send({ type: 'kill' });
+  await gateway.waitForEvent((event) => event.type === 'kill');
   const [first, second] = await Promise.all([
     gateway.call('tools/list', {}),
     gateway.call('tools/list', {}),
@@ -406,6 +409,7 @@ test('cancelling a request while a backend restarts prevents it from being forwa
 
   const before = gateway.events.length;
   gateway.child.send({ type: 'kill' });
+  await gateway.waitForEvent((event) => event.type === 'kill');
   gateway.request(555, 'resources/read', { uri: 'boost://x' }).catch(() => {});
   await gateway.waitForEvent((event) => event.type === 'initializeHeld');
   gateway.notify('notifications/cancelled', { requestId: 555 });
@@ -460,6 +464,7 @@ test('a restarted backend must negotiate the same protocol version', async (t) =
   const gateway = await startGateway(t, { restartProtocol: '2024-11-05' });
   await initialize(gateway);
   gateway.child.send({ type: 'kill' });
+  await gateway.waitForEvent((event) => event.type === 'kill');
   const response = await gateway.call('tools/list', {});
   const names = response.result.tools.map((tool) => tool.name);
   assert.ok(names.includes('use_project'));
