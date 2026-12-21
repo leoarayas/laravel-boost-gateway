@@ -55,7 +55,7 @@ async function mockSsh() {
           });
         } else if (request.id !== undefined && host !== 'hung') {
           const result = request.method === 'initialize'
-            ? { serverInfo: { name: host, version: '1' } }
+            ? { protocolVersion: '2025-06-18', serverInfo: { name: host, version: '1' } }
             : { tools: [{ name: host }] };
           rpc.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\n');
         }
@@ -80,6 +80,7 @@ test('SSH project switches stay responsive and preserve the backend on failure',
       BOOST_ROOTS: '',
       BOOST_ALIASES: '',
       BOOST_SSH_INITIALIZE_TIMEOUT_MS: '100',
+      BOOST_REMOTE_CACHE_MS: '0',
     },
   });
   t.after(async () => {
@@ -120,16 +121,18 @@ test('SSH project switches stay responsive and preserve the backend on failure',
     const { result } = await request('tools/list').reply;
     return result.tools.some((tool) => tool.name === name);
   };
-  assert.equal((await request('initialize', {}).reply).result.serverInfo.name, 'active');
+  assert.equal((await request('initialize', {}).reply).result.serverInfo.name, 'laravel-boost-gateway');
 
   const started = new Promise((resolve) => { probeStarted = resolve; });
   const switching = select('slow');
   await started;
   const ping = request('ping');
+  const statusDuringSwitch = request('tools/call', { name: 'status' });
   assert.deepEqual((await ping.reply).result, {});
   assert.equal(await toolsContain('active'), true);
   child.send('finish probe');
   assert.equal((await switching.reply).result.isError, undefined);
+  assert.equal(JSON.parse((await statusDuringSwitch.reply).result.content[0].text).switching, true);
   assert.ok(replyOrder.indexOf(ping.id) < replyOrder.indexOf(switching.id));
 
   const statusStarted = new Promise((resolve) => { probeStarted = resolve; });
@@ -140,6 +143,7 @@ test('SSH project switches stay responsive and preserve the backend on failure',
   child.send('finish probe');
   const payload = JSON.parse((await status.reply).result.content[0].text);
   assert.equal(payload.boostInstalled, true);
+  assert.equal(payload.switching, false);
   assert.equal(payload.project, 'ssh://slow/repos/app');
   assert.ok(replyOrder.indexOf(statusPing.id) < replyOrder.indexOf(status.id));
 
@@ -163,7 +167,7 @@ test('SSH project switches stay responsive and preserve the backend on failure',
   const beforeReinit = select('slow');
   await reinitProbe;
   const reinit = request('initialize', {});
-  assert.match((await reinit.reply).error.message, /changing projects/);
+  assert.match((await reinit.reply).error.message, /Already initialized/);
   child.send('finish probe');
   assert.equal((await beforeReinit.reply).result.isError, undefined);
   assert.equal(await toolsContain('slow'), true);

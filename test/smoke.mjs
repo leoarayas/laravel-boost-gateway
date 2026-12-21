@@ -8,10 +8,10 @@
  *
  * The first project is used as the initial target; when a second Laravel
  * project is given, the test also switches to it with `use_project` and checks
- * that the backend really changed. Exits non-zero on the first failure.
+ * that the backend really changed. It exits non-zero on the first failure.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -76,10 +76,16 @@ const text = (message) => message.result?.content?.[0]?.text ?? JSON.stringify(m
 function check(label, condition, detail = '') {
   if (condition) {
     console.log(`ok   ${label}`);
-  } else {
-    failures += 1;
-    console.log(`FAIL ${label}${detail ? ` — ${detail}` : ''}`);
+    return;
   }
+  throw new Error(`${label}${detail ? ` — ${detail}` : ''}`);
+}
+
+async function stopChild() {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise((resolveExit) => child.once('exit', resolveExit));
+  child.kill();
+  await Promise.race([exited, new Promise((resolveTimeout) => setTimeout(resolveTimeout, 3_000))]);
 }
 
 try {
@@ -119,7 +125,8 @@ try {
   failures += 1;
   console.log(`FAIL ${err.message}`);
 } finally {
-  child.kill();
+  await stopChild();
+  rmSync(stateDir, { recursive: true, force: true });
   console.log(failures === 0 ? '\nPASS' : `\n${failures} failure(s)`);
   process.exit(failures === 0 ? 0 : 1);
 }
