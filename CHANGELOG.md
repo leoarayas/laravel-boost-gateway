@@ -49,6 +49,11 @@
   leaving the client waiting forever.
 - `tools/list` falls back to the control tools on timeout, crash, write failure
   and invalid backend responses, not only explicit errors.
-- Added cross-direction ID collision and probe-cancellation regression tests.
+- Cancelling a request that is still waiting for the initial `initialize`
+  handshake prevents it from being forwarded or answered late.
+- Malformed asynchronous `tools/list` entries are filtered/caught instead of
+  crashing the gateway.
+- Added cross-direction ID collision, pre-ready cancellation, malformed-tools
+  and probe-cancellation regression tests.
 - Added `package.json`, metadata, CI matrix, `SECURITY.md`, `CONTRIBUTING.md`
   and unit/gateway regression tests.

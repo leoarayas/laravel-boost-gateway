@@ -105,6 +105,9 @@ async function installMock() {
             };
             if (process.env.MOCK_HUNG_INITIALIZE && initializeCount === 1) {
               report({ type: 'initializeHung', id: msg.id });
+            } else if (process.env.MOCK_HOLD_INITIALIZE && initializeCount === 1) {
+              heldInitialize = { rpc, respond: respondInitialize };
+              report({ type: 'initializeHeld', id: msg.id });
             } else if (process.env.MOCK_HOLD_RESTART && initializeCount > 1) {
               heldInitialize = { rpc, respond: respondInitialize };
               report({ type: 'initializeHeld', id: msg.id });
@@ -121,6 +124,8 @@ async function installMock() {
             if (process.env.MOCK_TOOLS_HUNG) {
               held.set(msg.id, { rpc, msg });
               report({ type: 'held', id: msg.id, method: msg.method });
+            } else if (process.env.MOCK_TOOLS_MALFORMED) {
+              reply(msg.id, { tools: [null] });
             } else if (process.env.MOCK_TOOLS_ERROR) {
               replyError(msg.id, -32603, 'tools/list failed');
             } else if (process.env.MOCK_PAGINATED) {
@@ -206,7 +211,8 @@ function makeProject(t) {
 
 async function startGateway(t, {
   protocolVersion, requestTimeout, projectSpec, paginated, holdRestart, hungInitialize,
-  restartProtocol, initTimeout, toolsError, toolsHung, holdProbe,
+  restartProtocol, initTimeout, toolsError, toolsHung, holdProbe, holdInitialize,
+  malformedTools,
 } = {}) {
   const { project, stateDir } = makeProject(t);
   const loader = 'data:text/javascript,' + encodeURIComponent('await (' + installMock.toString() + ')()');
@@ -229,6 +235,8 @@ async function startGateway(t, {
       ...(toolsError ? { MOCK_TOOLS_ERROR: '1' } : {}),
       ...(toolsHung ? { MOCK_TOOLS_HUNG: '1' } : {}),
       ...(holdProbe ? { MOCK_HOLD_PROBE: '1' } : {}),
+      ...(holdInitialize ? { MOCK_HOLD_INITIALIZE: '1' } : {}),
+      ...(malformedTools ? { MOCK_TOOLS_MALFORMED: '1' } : {}),
     },
   });
 
@@ -576,6 +584,39 @@ test('tools/list pagination appends control tools only on the final page', async
   assert.ok(names.includes('use_project'));
   assert.ok(names.includes('status'));
   assert.equal(new Set(names).size, names.length);
+});
+
+test('cancellation while the initial initialize is pending prevents forwarding', async (t) => {
+  const gateway = await startGateway(t, { holdInitialize: true });
+  const init = gateway.request(800, 'initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'gateway-test', version: '1' },
+  });
+  await gateway.waitForEvent((event) => event.type === 'initializeHeld');
+  gateway.child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 801, method: 'resources/read', params: { uri: 'boost://x' },
+  }) + '\n');
+  gateway.notify('notifications/cancelled', { requestId: 801 });
+  await gateway.call('ping', {}); // stdin barrier: cancellation has been processed
+  gateway.child.send({ type: 'releaseInitialize' });
+  await init;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.ok(!gateway.events.some((event) => (
+    event.type === 'request' && event.method === 'resources/read'
+  )));
+  assert.ok(!gateway.inbox.some((message) => message.id === 801));
+});
+
+test('malformed tools/list entries do not crash the gateway', async (t) => {
+  const gateway = await startGateway(t, { malformedTools: true });
+  await initialize(gateway);
+  const response = await gateway.call('tools/list', {});
+  const names = response.result.tools.map((tool) => tool && tool.name);
+  assert.ok(names.includes('use_project'));
+  assert.ok(names.includes('status'));
+  const ping = await gateway.call('ping', {});
+  assert.deepEqual(ping.result, {});
 });
 
 test('shutdown kills a backend that is still in its initial handshake', async (t) => {

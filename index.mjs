@@ -299,6 +299,7 @@ const pending = new Map();
 const clientRequests = new Map();
 const serverRequests = new Map();
 const controlRequests = new Map();
+const queuedMessages = new Map();
 
 function newMessageId(kind) {
   nextMessageId += 1;
@@ -471,7 +472,16 @@ function onChildMessage(msg, proc) {
       else replyError(entry.clientId, -32603, 'Laravel Boost returned an invalid response.');
       return;
     }
-    send({ jsonrpc: '2.0', id: entry.clientId, result: entry.transform ? entry.transform(msg.result) : msg.result });
+    let result;
+    try {
+      result = entry.transform ? entry.transform(msg.result) : msg.result;
+    } catch (err) {
+      log(`could not transform backend response: ${err.message}`);
+      if (entry.onError) entry.onError({ code: -32603, message: 'Laravel Boost returned an invalid response.' });
+      else replyError(entry.clientId, -32603, 'Laravel Boost returned an invalid response.');
+      return;
+    }
+    send({ jsonrpc: '2.0', id: entry.clientId, result });
     return;
   }
 
@@ -707,6 +717,15 @@ function cancelForward(params) {
     controlRequests.delete(clientId);
     control.controller?.abort();
     control.cleanup?.();
+    return;
+  }
+
+  // A request that arrived while initialize was still running is waiting in
+  // the pre-ready queue; mark it so it is never forwarded later.
+  const queued = queuedMessages.get(clientId);
+  if (queued) {
+    queued.cancelled = true;
+    queuedMessages.delete(clientId);
   }
 }
 
@@ -860,7 +879,8 @@ function gatewayCapabilities(backend = {}) {
 function withControlTools(result) {
   const source = result ?? {};
   const reserved = new Set(CONTROL_TOOLS.map((tool) => tool.name));
-  const tools = (Array.isArray(source.tools) ? source.tools : []).filter((tool) => !reserved.has(tool.name));
+  const tools = (Array.isArray(source.tools) ? source.tools : [])
+    .filter((tool) => tool && typeof tool === 'object' && !reserved.has(tool.name));
   return {
     ...source,
     // Control tools belong to the gateway: reserve their names and append them
@@ -1013,11 +1033,20 @@ function onClientMessage(msg) {
     }
     // Initialize is still running: queue this request instead of answering
     // with the control-only tool list or a spurious "no project" error.
-    clientReadyPromise
-      .then(() => handleReadyMessage(msg))
-      .catch((err) => {
-        if (id !== undefined) replyError(id, -32603, err.message);
-      });
+    if (id !== undefined) {
+      const record = { msg, cancelled: false };
+      queuedMessages.set(id, record);
+      clientReadyPromise
+        .then(() => {
+          queuedMessages.delete(id);
+          if (!record.cancelled) handleReadyMessage(msg);
+        })
+        .catch((err) => replyError(id, -32603, err.message));
+    } else {
+      clientReadyPromise
+        .then(() => handleReadyMessage(msg))
+        .catch((err) => log(`could not process queued notification: ${err.message}`));
+    }
     return;
   }
 
