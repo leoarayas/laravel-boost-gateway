@@ -32,8 +32,17 @@ async function installMock() {
     }
   };
 
-  childProcess.execFile = (_file, _args, _options, callback) => {
-    setImmediate(() => callback(null, 'artisan\nboost\n', ''));
+  childProcess.execFile = (_file, _args, options, callback) => {
+    if (!process.env.MOCK_HOLD_PROBE) {
+      setImmediate(() => callback(null, 'artisan\nboost\n', ''));
+      return;
+    }
+    report({ type: 'probeHeld' });
+    options.signal?.addEventListener('abort', () => {
+      report({ type: 'probeAborted' });
+      const error = Object.assign(new Error('aborted'), { name: 'AbortError' });
+      callback(error, '', '');
+    }, { once: true });
   };
 
   childProcess.spawn = (_file, args) => {
@@ -68,7 +77,14 @@ async function installMock() {
             continue;
           }
           const isResponse = msg.method === undefined && (Object.hasOwn(msg, 'result') || Object.hasOwn(msg, 'error'));
-          report({ type: isResponse ? 'response' : 'request', id: msg.id, method: msg.method, params: msg.params });
+          report({
+            type: isResponse ? 'response' : 'request',
+            id: msg.id,
+            method: msg.method,
+            params: msg.params,
+            result: msg.result,
+            error: msg.error,
+          });
 
           if (isResponse) {
             /* response to a server-initiated request */
@@ -102,7 +118,10 @@ async function installMock() {
           } else if (!initialized) {
             replyError(msg.id, -32002, 'Server not initialized');
           } else if (msg.method === 'tools/list') {
-            if (process.env.MOCK_TOOLS_ERROR) {
+            if (process.env.MOCK_TOOLS_HUNG) {
+              held.set(msg.id, { rpc, msg });
+              report({ type: 'held', id: msg.id, method: msg.method });
+            } else if (process.env.MOCK_TOOLS_ERROR) {
               replyError(msg.id, -32603, 'tools/list failed');
             } else if (process.env.MOCK_PAGINATED) {
               if (msg.params?.cursor === 'p2') {
@@ -187,7 +206,7 @@ function makeProject(t) {
 
 async function startGateway(t, {
   protocolVersion, requestTimeout, projectSpec, paginated, holdRestart, hungInitialize,
-  restartProtocol, initTimeout, toolsError,
+  restartProtocol, initTimeout, toolsError, toolsHung, holdProbe,
 } = {}) {
   const { project, stateDir } = makeProject(t);
   const loader = 'data:text/javascript,' + encodeURIComponent('await (' + installMock.toString() + ')()');
@@ -208,6 +227,8 @@ async function startGateway(t, {
       ...(hungInitialize ? { MOCK_HUNG_INITIALIZE: '1' } : {}),
       ...(restartProtocol ? { MOCK_RESTART_PROTOCOL: restartProtocol } : {}),
       ...(toolsError ? { MOCK_TOOLS_ERROR: '1' } : {}),
+      ...(toolsHung ? { MOCK_TOOLS_HUNG: '1' } : {}),
+      ...(holdProbe ? { MOCK_HOLD_PROBE: '1' } : {}),
     },
   });
 
@@ -422,6 +443,27 @@ test('cancelling a request while a backend restarts prevents it from being forwa
   )), JSON.stringify(after.filter((event) => event.type !== 'spawn')));
 });
 
+test('cancelling use_project during its SSH probe aborts the probe', async (t) => {
+  const gateway = await startGateway(t, { holdProbe: true });
+  await initialize(gateway);
+
+  gateway.child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 557,
+    method: 'tools/call',
+    params: { name: 'use_project', arguments: { project: 'ssh://deploy@example.test/srv/app' } },
+  }) + '\n');
+  await gateway.waitForEvent((event) => event.type === 'probeHeld');
+  gateway.notify('notifications/cancelled', { requestId: 557 });
+  await gateway.waitForEvent((event) => event.type === 'probeAborted');
+  await gateway.call('ping', {});
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(!gateway.inbox.some((message) => message.id === 557));
+
+  const status = await gateway.call('tools/call', { name: 'status', arguments: {} });
+  assert.equal(JSON.parse(status.result.content[0].text).project, gateway.project);
+});
+
 test('cancelling use_project preserves the current project', async (t) => {
   const gateway = await startGateway(t, { holdRestart: true });
   await initialize(gateway);
@@ -432,15 +474,17 @@ test('cancelling use_project preserves the current project', async (t) => {
   writeFileSync(join(other, 'artisan'), '');
   t.after(() => rmSync(base, { recursive: true, force: true }));
 
-  const switching = gateway.request(556, 'tools/call', {
-    name: 'use_project', arguments: { project: other },
-  });
+  gateway.child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 556,
+    method: 'tools/call',
+    params: { name: 'use_project', arguments: { project: other } },
+  }) + '\n');
   await gateway.waitForEvent((event) => event.type === 'initializeHeld');
   gateway.notify('notifications/cancelled', { requestId: 556 });
   await gateway.call('ping', {}); // stdin barrier: cancellation has been processed
-  const result = await switching;
-  assert.equal(result.result.isError, true);
-  assert.match(result.result.content[0].text, /cancelled/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(!gateway.inbox.some((message) => message.id === 556));
 
   const status = await gateway.call('tools/call', { name: 'status', arguments: {} });
   assert.equal(JSON.parse(status.result.content[0].text).project, gateway.project);
@@ -458,6 +502,52 @@ test('an unanswered server-initiated request times out and is cancelled', async 
   assert.equal(cancelled.params.requestId, request.id);
   const terminal = await gateway.waitForEvent((event) => event.type === 'response' && event.id === 99);
   assert.equal(terminal.id, 99);
+  assert.equal(terminal.error.code, -32000);
+});
+
+test('backend death cancels relayed server requests instead of abandoning them', async (t) => {
+  const gateway = await startGateway(t);
+  await initialize(gateway);
+
+  gateway.child.send({ type: 'serverRequest', id: 99, method: 'roots/list' });
+  const request = await gateway.waitForMessage((message) => message.method === 'roots/list');
+  gateway.child.send({ type: 'kill' });
+  const cancelled = await gateway.waitForMessage((message) => (
+    message.method === 'notifications/cancelled' && message.params.requestId === request.id
+  ));
+  assert.equal(cancelled.params.requestId, request.id);
+});
+
+test('an ID collision across directions cannot cancel the wrong request', async (t) => {
+  const gateway = await startGateway(t);
+  await initialize(gateway);
+
+  const held = gateway.waitForEvent((event) => event.type === 'held');
+  gateway.request(42, 'resources/read', { uri: 'boost://x' }).catch(() => {});
+  const forwarded = await held;
+
+  gateway.child.send({ type: 'serverRequest', id: forwarded.id, method: 'roots/list' });
+  const relayed = await gateway.waitForMessage((message) => message.method === 'roots/list');
+  gateway.child.send({ type: 'backendCancel', id: forwarded.id });
+  const cancelled = await gateway.waitForMessage((message) => (
+    message.method === 'notifications/cancelled' && message.params.requestId === relayed.id
+  ));
+  assert.equal(cancelled.params.requestId, relayed.id);
+  assert.notEqual(cancelled.params.requestId, 42);
+  assert.ok(!gateway.events.some((event) => (
+    event.type === 'request'
+    && event.method === 'notifications/cancelled'
+    && event.params.requestId === forwarded.id
+  )));
+});
+
+test('tools/list timeout falls back to the control tools', async (t) => {
+  const gateway = await startGateway(t, { toolsHung: true, requestTimeout: 100 });
+  await initialize(gateway);
+  const response = await gateway.call('tools/list', {});
+  const names = response.result.tools.map((tool) => tool.name);
+  assert.ok(names.includes('use_project'));
+  assert.ok(names.includes('status'));
 });
 
 test('a restarted backend must negotiate the same protocol version', async (t) => {
@@ -536,14 +626,25 @@ test('initialize is negotiated, capabilities are honest and a second initialize 
   assert.equal(second.error.code, -32600);
 });
 
-test('the backend version chosen at initialize is what the client sees', async (t) => {
+test('an unsupported requested version lets the backend pick a supported one', async (t) => {
+  const gateway = await startGateway(t, { protocolVersion: '2024-11-05' });
+  const init = await gateway.call('initialize', {
+    protocolVersion: '1999-01-01',
+    capabilities: {},
+    clientInfo: { name: 'gateway-test', version: '1' },
+  });
+  assert.equal(init.result.protocolVersion, '2024-11-05');
+});
+
+test('a supported requested version cannot be silently downgraded', async (t) => {
   const gateway = await startGateway(t, { protocolVersion: '2024-11-05' });
   const init = await gateway.call('initialize', {
     protocolVersion: '2025-06-18',
     capabilities: {},
     clientInfo: { name: 'gateway-test', version: '1' },
   });
-  assert.equal(init.result.protocolVersion, '2024-11-05');
+  assert.equal(init.result.protocolVersion, '2025-06-18');
+  assert.match(init.result.instructions, /Could not start Laravel Boost/);
 });
 
 test('invalid JSON gets a parse error and use_project on the current project is a no-op', async (t) => {

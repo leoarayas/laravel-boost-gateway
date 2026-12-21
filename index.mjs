@@ -223,7 +223,7 @@ function normalizeInput(input) {
  * Resolve a project. Returns `{ dir, boostInstalled? }` or `{ error }`:
  * the reason is shown to the agent instead of only being logged on stderr.
  */
-async function resolveProject(input) {
+async function resolveProject(input, { signal } = {}) {
   const trimmed = normalizeInput(input);
   if (!trimmed) return { error: 'Project is required.' };
 
@@ -237,7 +237,7 @@ async function resolveProject(input) {
 
   const remote = parseRemote(raw);
   if (remote) {
-    const info = await cachedRemoteInfo(remote);
+    const info = await cachedRemoteInfo(remote, signal);
     if (!info.reachable) {
       return { error: `SSH project ${remote.shorthand} is not reachable${info.stderr ? `: ${info.stderr}` : '.'}` };
     }
@@ -261,10 +261,14 @@ async function resolveProject(input) {
 const remoteInfoCache = new Map();
 
 /** Short cache so `status` and a switch probe do not pay two SSH round trips. */
-async function cachedRemoteInfo(remote) {
+async function cachedRemoteInfo(remote, signal = null) {
   const cached = remoteInfoCache.get(remote.shorthand);
   if (cached && REMOTE_CACHE_MS > 0 && Date.now() - cached.at < REMOTE_CACHE_MS) return cached.info;
-  const info = await remoteProjectInfo(remote, { signal: shutdown.signal });
+  const effective = signal && typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([shutdown.signal, signal])
+    : (signal ?? shutdown.signal);
+  const info = await remoteProjectInfo(remote, { signal: effective });
+  if (effective.aborted) return info;
   if (remoteInfoCache.size >= 100) {
     remoteInfoCache.delete(remoteInfoCache.keys().next().value);
   }
@@ -463,7 +467,8 @@ function onChildMessage(msg, proc) {
       return;
     }
     if (!Object.hasOwn(msg, 'result')) {
-      replyError(entry.clientId, -32603, 'Laravel Boost returned an invalid response.');
+      if (entry.onError) entry.onError({ code: -32603, message: 'Laravel Boost returned an invalid response.' });
+      else replyError(entry.clientId, -32603, 'Laravel Boost returned an invalid response.');
       return;
     }
     send({ jsonrpc: '2.0', id: entry.clientId, result: entry.transform ? entry.transform(msg.result) : msg.result });
@@ -529,12 +534,23 @@ function failAllPending(proc, message) {
       continue;
     }
     clientRequests.delete(entry.clientId);
-    if (!shutdown.signal.aborted) replyError(entry.clientId, -32000, message);
+    if (shutdown.signal.aborted) continue;
+    if (entry.onError) entry.onError({ code: -32000, message });
+    else replyError(entry.clientId, -32000, message);
   }
   for (const [id, entry] of serverRequests) {
     if (entry.proc !== proc) continue;
     clearTimeout(entry.timer);
     serverRequests.delete(id);
+    if (!shutdown.signal.aborted) {
+      // Do not leave the client waiting on roots/sampling after the backend
+      // that asked for it died.
+      send({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: id, reason: message },
+      });
+    }
   }
 }
 
@@ -649,14 +665,16 @@ async function forward(id, method, params, transform, { fallback, onError } = {}
       method: 'notifications/cancelled',
       params: { requestId: internalId, reason: `${method} timed out in the gateway` },
     }, proc);
-    replyError(id, -32000, `${method} timed out`);
+    if (entry.onError) entry.onError({ code: -32000, message: `${method} timed out` });
+    else replyError(id, -32000, `${method} timed out`);
   }, REQUEST_TIMEOUT_MS);
 
   if (!writeChild({ jsonrpc: '2.0', id: internalId, method, params }, proc)) {
     pending.delete(internalId);
     clientRequests.delete(id);
     clearTimeout(entry.timer);
-    replyError(id, -32000, 'Could not write to Laravel Boost.');
+    if (entry.onError) entry.onError({ code: -32000, message: 'Could not write to Laravel Boost.' });
+    else replyError(id, -32000, 'Could not write to Laravel Boost.');
   }
 }
 
@@ -687,6 +705,7 @@ function cancelForward(params) {
   if (control) {
     control.cancelled = true;
     controlRequests.delete(clientId);
+    control.controller?.abort();
     control.cleanup?.();
   }
 }
@@ -719,7 +738,7 @@ function textResult(text, isError = false) {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
 }
 
-async function statusPayload() {
+async function statusPayload(signal = null) {
   const project = target;
   const remote = parseRemote(project);
   const status = {
@@ -731,7 +750,7 @@ async function statusPayload() {
     server: childInfo,
   };
   if (remote) {
-    const info = await cachedRemoteInfo(remote);
+    const info = await cachedRemoteInfo(remote, signal);
     return {
       ...status,
       remote: remote.host,
@@ -747,8 +766,8 @@ async function statusPayload() {
   };
 }
 
-async function handleStatus() {
-  return textResult(JSON.stringify(await statusPayload(), null, 2));
+async function handleStatus(token = null) {
+  return textResult(JSON.stringify(await statusPayload(token?.controller?.signal ?? null), null, 2));
 }
 
 let projectOperation = Promise.resolve();
@@ -762,9 +781,9 @@ function queueProjectOperation(operation) {
   return result;
 }
 
-async function handleUseProject(args, token = { cancelled: false, cleanup: null }) {
+async function handleUseProject(args, token = { cancelled: false, cleanup: null, controller: new AbortController() }) {
   if (token.cancelled) return textResult('use_project cancelled.', true);
-  const project = await resolveProject(args?.project);
+  const project = await resolveProject(args?.project, { signal: token.controller?.signal });
   if (token.cancelled) return textResult('use_project cancelled.', true);
   if (!project?.dir) return textResult(project?.error ?? 'Project is required.', true);
 
@@ -916,6 +935,12 @@ async function handleInitialize(id, params) {
     try {
       const result = await initializeChild(backend.proc, initializeTimeout(resolvedProject.dir));
       const backendVersion = backendProtocolVersion(result);
+      const requestedVersion = params?.protocolVersion;
+      if (SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion) && backendVersion !== version) {
+        throw new Error(
+          `it speaks MCP ${backendVersion}, the client requested ${requestedVersion}`,
+        );
+      }
       rememberProtocolVersion(backendVersion);
       attachChild(resolvedProject.dir, backend, result.serverInfo ?? null);
       return reply(id, {
@@ -1018,18 +1043,29 @@ function handleReadyMessage(msg) {
     if (id === undefined) return;
     const name = params?.name;
     if (name === 'use_project') {
-      const token = { cancelled: false, cleanup: null };
+      const token = { cancelled: false, cleanup: null, controller: new AbortController() };
       controlRequests.set(id, token);
       queueProjectOperation(() => handleUseProject(params?.arguments ?? {}, token))
-        .then((result) => reply(id, result))
-        .catch((err) => reply(id, textResult(`use_project failed: ${err.message}`, true)))
+        .then((result) => {
+          if (!token.cancelled) reply(id, result);
+        })
+        .catch((err) => {
+          if (!token.cancelled) reply(id, textResult(`use_project failed: ${err.message}`, true));
+        })
         .finally(() => controlRequests.delete(id));
       return;
     }
     if (name === 'status') {
-      handleStatus()
-        .then((result) => reply(id, result))
-        .catch((err) => reply(id, textResult(`status failed: ${err.message}`, true)));
+      const token = { cancelled: false, cleanup: null, controller: new AbortController() };
+      controlRequests.set(id, token);
+      handleStatus(token)
+        .then((result) => {
+          if (!token.cancelled) reply(id, result);
+        })
+        .catch((err) => {
+          if (!token.cancelled) reply(id, textResult(`status failed: ${err.message}`, true));
+        })
+        .finally(() => controlRequests.delete(id));
       return;
     }
   }

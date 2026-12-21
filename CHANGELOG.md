@@ -41,5 +41,14 @@
 - Notifications pipelined during `initialize` are queued instead of dropped.
 - A restarted backend must negotiate the same protocol version as the session.
 - Added `BOOST_SSH_PROBE_TIMEOUT_MS` and documented the SSH startup budget.
+- A supported requested MCP version can no longer be silently downgraded by
+  the backend; an unsupported request may still negotiate down.
+- Cancelling `use_project` or a remote `status` aborts the SSH probe, and
+  cancelled control calls no longer send a late response.
+- Backend death now cancels relayed server-initiated requests instead of
+  leaving the client waiting forever.
+- `tools/list` falls back to the control tools on timeout, crash, write failure
+  and invalid backend responses, not only explicit errors.
+- Added cross-direction ID collision and probe-cancellation regression tests.
 - Added `package.json`, metadata, CI matrix, `SECURITY.md`, `CONTRIBUTING.md`
   and unit/gateway regression tests.
