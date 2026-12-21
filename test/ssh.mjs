@@ -80,6 +80,7 @@ test('SSH project switches stay responsive and preserve the backend on failure',
       BOOST_ROOTS: '',
       BOOST_ALIASES: '',
       BOOST_SSH_INITIALIZE_TIMEOUT_MS: '100',
+      BOOST_REMOTE_CACHE_MS: '0',
     },
   });
   t.after(async () => {
@@ -120,7 +121,7 @@ test('SSH project switches stay responsive and preserve the backend on failure',
     const { result } = await request('tools/list').reply;
     return result.tools.some((tool) => tool.name === name);
   };
-  assert.equal((await request('initialize', {}).reply).result.serverInfo.name, 'active');
+  assert.equal((await request('initialize', {}).reply).result.serverInfo.name, 'laravel-boost-gateway');
 
   const started = new Promise((resolve) => { probeStarted = resolve; });
   const switching = select('slow');

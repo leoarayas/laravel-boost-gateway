@@ -9,88 +9,17 @@
  * `use` only writes the pointer file: the running gateway switches when the
  * agent calls the `use_project` tool, or when McpMux reconnects the server.
  */
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
-import { parseRemote, remoteProjectInfo } from './lib.mjs';
+import { delimiter, join } from 'node:path';
+import {
+  findLocalProject, listLocalProjects, parseRemote, projectAliases, projectRoots, remoteProjectInfo,
+} from './lib.mjs';
 
 const STATE_DIR = process.env.BOOST_STATE_DIR || join(homedir(), '.mcpmux-boost');
 const STATE_FILE = join(STATE_DIR, 'state.json');
 
-const roots = () =>
-  [
-    ...(process.env.BOOST_ROOTS ? process.env.BOOST_ROOTS.split(delimiter) : []),
-    join(homedir(), 'Sites'),
-    join(homedir(), 'repos'),
-  ].filter((root) => existsSync(root));
-
-const isProject = (dir) => {
-  try {
-    return statSync(dir).isDirectory() && existsSync(join(dir, 'artisan'));
-  } catch {
-    return false;
-  }
-};
-
 const hasBoost = (dir) => existsSync(join(dir, 'vendor', 'laravel', 'boost'));
-
-function projects() {
-  const found = [];
-  for (const root of roots()) {
-    for (const name of readdirSync(root)) {
-      const dir = join(root, name);
-      if (isProject(dir)) found.push({ name, dir, boost: hasBoost(dir) });
-    }
-  }
-  return found.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-const aliases = () =>
-  Object.fromEntries(
-    (process.env.BOOST_ALIASES ?? '')
-      .split(/[;\n]/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => {
-        const index = line.indexOf('=');
-        return index === -1 ? ['', ''] : [line.slice(0, index).trim().toLowerCase(), line.slice(index + 1).trim()];
-      })
-      .filter(([name, value]) => name && value),
-  );
-
-async function resolveProject(input) {
-  const trimmed = input.trim().replace(/^"|"$/g, '');
-  const raw = aliases()[trimmed.toLowerCase()] ?? trimmed;
-
-  const remote = parseRemote(raw);
-  if (remote) {
-    const info = await remoteProjectInfo(remote);
-    if (info.artisan) return { dir: remote.shorthand, boostInstalled: info.boost };
-    console.error(`ssh project ${remote.shorthand} is not usable: ${info.reachable ? 'no artisan there' : 'ssh failed'}`);
-    process.exit(1);
-  }
-
-  const expanded = raw.startsWith('~') ? join(homedir(), raw.slice(1)) : raw;
-  if (isAbsolute(expanded) && isProject(expanded)) return { dir: resolve(expanded) };
-
-  const all = projects();
-  const exact = all.filter((p) => p.name === expanded);
-  if (exact.length === 1) return { dir: exact[0].dir };
-
-  for (const prefix of [expanded, `_wt-${expanded}`, `wt-${expanded}`]) {
-    const match = all.filter((p) => p.name === prefix);
-    if (match.length === 1) return { dir: match[0].dir };
-  }
-
-  const partial = all.filter((p) => p.name.startsWith(expanded));
-  if (partial.length === 1) return { dir: partial[0].dir };
-  if (partial.length > 1) {
-    console.error(`ambiguous "${input}": ${partial.map((p) => p.name).join(', ')}`);
-    process.exit(1);
-  }
-  console.error(`no Laravel project matches "${input}"`);
-  process.exit(1);
-}
 
 function readState() {
   try {
@@ -100,66 +29,142 @@ function readState() {
   }
 }
 
+/** Atomic write: a concurrent reader never sees a half-written pointer. */
+function writeState(project) {
+  const temp = `${STATE_FILE}.${process.pid}.tmp`;
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(temp, `${JSON.stringify({ project, updatedAt: new Date().toISOString() }, null, 2)}\n`);
+    renameSync(temp, STATE_FILE);
+    return null;
+  } catch (err) {
+    console.error(`warning: could not persist ${STATE_FILE}: ${err.message}`);
+    try {
+      unlinkSync(temp);
+    } catch {
+      /* best effort */
+    }
+    return err.message;
+  }
+}
+
+function fail(message) {
+  console.error(message);
+  process.exit(1);
+}
+
+const normalize = (input) => (typeof input === 'string' ? input.trim().replace(/^"|"$/g, '') : '');
+
+async function resolveProject(input) {
+  const trimmed = normalize(input);
+  if (!trimmed) fail('Project is required.');
+
+  const aliases = projectAliases();
+  const raw = Object.hasOwn(aliases, trimmed.toLowerCase()) ? aliases[trimmed.toLowerCase()] : trimmed;
+  if (typeof raw !== 'string' || !raw.trim()) fail(`no Laravel project matches "${trimmed}"`);
+
+  if (/^ssh:\/\//i.test(raw) && !parseRemote(raw)) {
+    fail(`invalid SSH project "${raw}": expected ssh://[user@]host[:port]/absolute/path`);
+  }
+
+  const remote = parseRemote(raw);
+  if (remote) {
+    const info = await remoteProjectInfo(remote);
+    if (!info.reachable) fail(`ssh project ${remote.shorthand} is not reachable${info.stderr ? `: ${info.stderr}` : ''}`);
+    if (!info.artisan) fail(`ssh project ${remote.shorthand} has no artisan file`);
+    return { dir: remote.shorthand, boostInstalled: info.boost };
+  }
+
+  const found = findLocalProject(raw);
+  if (!found) {
+    const roots = projectRoots().join(', ') || '(none)';
+    fail(`no Laravel project matches "${trimmed}" under ${roots}`);
+  }
+  if (found.ambiguous) fail(`ambiguous "${trimmed}": ${found.ambiguous.join(', ')}`);
+  return { dir: found.dir };
+}
+
 const [, , command, ...args] = process.argv;
 
 /** `ssh://` aliases (for example `arven=ssh://alfred/repos/arven-app`). */
 function remoteAliases() {
-  return Object.entries(aliases())
+  return Object.entries(projectAliases())
     .map(([name, value]) => ({ name, remote: parseRemote(value) }))
     .filter((entry) => entry.remote);
 }
 
+function localAliases() {
+  return Object.entries(projectAliases())
+    .filter(([, value]) => !parseRemote(value))
+    .map(([name, value]) => ({ name, dir: findLocalProject(value)?.dir ?? null }))
+    .filter((entry) => entry.dir);
+}
+
+function help() {
+  console.log(`Laravel Boost gateway helper
+
+  node boost.mjs list
+  node boost.mjs use <project|path|ssh://host/path>
+  node boost.mjs status
+
+Variables: BOOST_STATE_DIR, BOOST_ROOTS (roots separated by "${delimiter}"), BOOST_PROJECT,
+           BOOST_PHP, BOOST_SSH, BOOST_SSH_PHP, BOOST_SSH_PATH, BOOST_ALIASES`);
+}
+
 if (command === 'list') {
-  const current = readState()?.project;
-  for (const project of projects()) {
+  const stored = readState()?.project;
+  const current = process.env.BOOST_PROJECT || stored;
+  for (const project of listLocalProjects(projectRoots())) {
     const mark = project.dir === current ? '*' : ' ';
-    console.log(`${mark} ${project.name.padEnd(34)} ${project.boost ? 'boost' : '     '}  ${project.dir}`);
+    console.log(`${mark} ${project.name.padEnd(34)} ${hasBoost(project.dir) ? 'boost' : '     '}  ${project.dir}`);
   }
-  for (const { name, remote } of remoteAliases()) {
-    const info = await remoteProjectInfo(remote);
+  for (const { name, dir } of localAliases()) {
+    console.log(`  ${name.padEnd(34)} ${hasBoost(dir) ? 'boost' : '     '}  ${dir}  (alias)`);
+  }
+  const remotes = await Promise.all(
+    remoteAliases().map(async ({ name, remote }) => ({ name, remote, info: await remoteProjectInfo(remote) })),
+  );
+  for (const { name, remote, info } of remotes) {
     const mark = remote.shorthand === current ? '*' : ' ';
     const status = info.artisan ? (info.boost ? 'boost' : '     ') : '  ?? ';
     console.log(`${mark} ${name.padEnd(34)} ${status}  ${remote.shorthand}  (ssh ${remote.host})`);
   }
 } else if (command === 'use') {
-  if (!args[0]) {
-    console.error('usage: node boost.mjs use <project>');
-    process.exit(1);
-  }
+  if (!args[0]) fail('usage: node boost.mjs use <project>');
   const { dir, boostInstalled } = await resolveProject(args[0]);
-  mkdirSync(STATE_DIR, { recursive: true });
-  writeFileSync(STATE_FILE, `${JSON.stringify({ project: dir, updatedAt: new Date().toISOString() }, null, 2)}\n`);
+  writeState(dir);
   const remote = parseRemote(dir);
-  console.log(`boost -> ${dir}${remote ? `  (ssh ${remote.host})` : ''}`);
+  console.log(`boost -> ${dir}${remote ? `  (ssh ${remote.host}${remote.port ? `:${remote.port}` : ''})` : ''}`);
   if (!(boostInstalled ?? hasBoost(dir))) {
-    console.log('  (laravel/boost no está en vendor: el MCP arrancará sin tools)');
+    console.log('  (laravel/boost is not in vendor: the MCP server will start without Boost tools)');
   }
-  console.log('  el gateway en McpMux toma el cambio cuando el agente llame use_project o al reconectar');
+  console.log('  the running gateway picks this up when the agent calls use_project or reconnects');
 } else if (command === 'status') {
-  const state = readState();
-  const dir = state?.project ?? null;
-  console.log(`project: ${dir ?? '(sin asignar)'}`);
+  const envProject = process.env.BOOST_PROJECT;
+  const stored = readState()?.project ?? null;
+  const dir = envProject ?? stored;
+  console.log(`project: ${dir ?? '(unassigned)'}`);
+  console.log(`source:  ${envProject ? 'BOOST_PROJECT' : stored ? 'state file' : 'none'}`);
+  if (envProject && stored && envProject !== stored) {
+    console.log(`state:   ${stored} (ignored while BOOST_PROJECT is set)`);
+  }
   if (dir) {
     const remote = parseRemote(dir);
     if (remote) {
       const info = await remoteProjectInfo(remote);
-      console.log(`ssh:     ${remote.host}${info.reachable ? '' : ' (sin respuesta)'}`);
-      console.log(`artisan: ${info.artisan ? 'ok' : 'falta'}`);
-      console.log(`boost:   ${info.boost ? 'ok' : 'falta (vendor/laravel/boost)'}`);
+      console.log(`ssh:     ${remote.host}${info.reachable ? '' : ' (no response)'}`);
+      console.log(`artisan: ${info.artisan ? 'ok' : 'missing'}`);
+      console.log(`boost:   ${info.boost ? 'ok' : 'missing (vendor/laravel/boost)'}`);
     } else {
-      console.log(`artisan: ${existsSync(join(dir, 'artisan')) ? 'ok' : 'falta'}`);
-      console.log(`boost:   ${hasBoost(dir) ? 'ok' : 'falta (vendor/laravel/boost)'}`);
+      console.log(`artisan: ${existsSync(join(dir, 'artisan')) ? 'ok' : 'missing'}`);
+      console.log(`boost:   ${hasBoost(dir) ? 'ok' : 'missing (vendor/laravel/boost)'}`);
     }
   }
   console.log(`state:   ${STATE_FILE}`);
+} else if (!command || command === '--help' || command === '-h' || command === 'help') {
+  help();
+  process.exit(0);
 } else {
-  console.log(`Laravel Boost gateway helper
-
-  node boost.mjs list
-  node boost.mjs use <proyecto|ruta|ssh://host/ruta>
-  node boost.mjs status
-
-Variables: BOOST_STATE_DIR, BOOST_ROOTS (roots separados por "${delimiter}"), BOOST_PROJECT, BOOST_PHP,
-           BOOST_SSH, BOOST_SSH_PHP, BOOST_SSH_PATH`);
-  process.exit(command ? 1 : 0);
+  help();
+  process.exit(1);
 }

@@ -1,0 +1,44 @@
+{
+  "name": "laravel-boost-gateway",
+  "version": "0.3.0",
+  "description": "One laravel-boost MCP entry for many Laravel apps and worktrees, switching projects mid-session over stdio.",
+  "type": "module",
+  "bin": {
+    "laravel-boost-gateway": "index.mjs",
+    "boost-gateway": "boost.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "lib.mjs",
+    "boost.mjs",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "test": "node --test test/ssh.mjs test/unit.mjs test/gateway.mjs",
+    "test:smoke": "node test/smoke.mjs",
+    "check": "node --check lib.mjs && node --check index.mjs && node --check boost.mjs && node --check test/smoke.mjs && node --check test/ssh.mjs && node --check test/unit.mjs && node --check test/gateway.mjs"
+  },
+  "engines": {
+    "node": ">=20.6"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leoarayas/laravel-boost-gateway.git"
+  },
+  "bugs": {
+    "url": "https://github.com/leoarayas/laravel-boost-gateway/issues"
+  },
+  "homepage": "https://github.com/leoarayas/laravel-boost-gateway#readme",
+  "keywords": [
+    "laravel",
+    "boost",
+    "mcp",
+    "model-context-protocol",
+    "mcp-server",
+    "stdio"
+  ],
+  "author": "Leo Araya",
+  "license": "MIT"
+}
