@@ -936,7 +936,13 @@ function markClientReady() {
 async function handleInitialize(id, params) {
   const version = negotiateProtocolVersion(params?.protocolVersion);
   try {
-    clientInitParams = params && typeof params === 'object' ? { ...params, protocolVersion: version } : null;
+    clientInitParams = params && typeof params === 'object' && !Array.isArray(params)
+      ? { ...params, protocolVersion: version }
+      : {
+        protocolVersion: version,
+        capabilities: {},
+        clientInfo: { name: SERVER_NAME, version: VERSION },
+      };
     const resolvedProject = await resolveInitialTarget();
 
     if (!resolvedProject) {
@@ -1188,6 +1194,10 @@ process.stdout.on('error', (err) => {
 });
 process.stderr.on('error', () => {
   /* nothing sensible left to report to */
+});
+process.stdin.on('error', (err) => {
+  log(`stdin error: ${err.message}`);
+  exitGateway();
 });
 
 process.stdin.on('end', exitGateway);

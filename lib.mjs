@@ -2,7 +2,7 @@
  * Shared helpers: remote projects over SSH and local project discovery.
  *
  * A remote project is written `ssh://<host>/<absolute-path>` — for example
- * `ssh://alfred/repos/arven-app`. It is meant for code that lives on a
+ * `ssh://builder/srv/acme`. It is meant for code that lives on a
  * machine where PHP reads it from local disk: on Windows, a PHP process over
  * an SMB share takes ~60 s just to boot `artisan`, which blows past every MCP
  * client timeout.
@@ -69,7 +69,7 @@ function parseAuthority(authority) {
   return { user, host, port };
 }
 
-/** `ssh://alfred/repos/arven-app/` -> `{ host, port, dir, shorthand }`, or null. */
+/** `ssh://builder/srv/acme/` -> `{ host, port, user, destination, dir, shorthand }`, or null. */
 export function parseRemote(spec) {
   if (typeof spec !== 'string') return null;
   const match = spec.trim().match(REMOTE_PATTERN);
@@ -187,7 +187,7 @@ export function remoteBoostCommand(dir) {
   return `cd ${shellQuote(dir)} && ${pathLine}${shellQuote(php)} artisan boost:mcp`;
 }
 
-/** `BOOST_ALIASES="folvia=sii-facturacion;arven=arven-app"` -> map. */
+/** `BOOST_ALIASES="acme=acme-app;builder=ssh://builder/srv/acme"` -> map. */
 export function projectAliases(env = process.env) {
   const pairs = (env.BOOST_ALIASES ?? '')
     .split(/[;\n]/)

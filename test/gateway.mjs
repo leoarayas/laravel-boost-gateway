@@ -194,6 +194,12 @@ async function installMock() {
     }
   });
 
+  if (process.env.MOCK_STDIN_ERROR) {
+    setTimeout(() => {
+      process.stdin.emit('error', Object.assign(new Error('EIO'), { code: 'EIO' }));
+    }, 100);
+  }
+
   syncBuiltinESMExports();
 }
 
@@ -212,7 +218,7 @@ function makeProject(t) {
 async function startGateway(t, {
   protocolVersion, requestTimeout, projectSpec, paginated, holdRestart, hungInitialize,
   restartProtocol, initTimeout, toolsError, toolsHung, holdProbe, holdInitialize,
-  malformedTools,
+  malformedTools, stdinError,
 } = {}) {
   const { project, stateDir } = makeProject(t);
   const loader = 'data:text/javascript,' + encodeURIComponent('await (' + installMock.toString() + ')()');
@@ -237,6 +243,7 @@ async function startGateway(t, {
       ...(holdProbe ? { MOCK_HOLD_PROBE: '1' } : {}),
       ...(holdInitialize ? { MOCK_HOLD_INITIALIZE: '1' } : {}),
       ...(malformedTools ? { MOCK_TOOLS_MALFORMED: '1' } : {}),
+      ...(stdinError ? { MOCK_STDIN_ERROR: '1' } : {}),
     },
   });
 
@@ -631,6 +638,26 @@ test('shutdown kills a backend that is still in its initial handshake', async (t
   gateway.child.stdin.end();
   await exited;
   assert.ok(gateway.events.some((event) => event.type === 'kill'));
+});
+
+test('stdin errors shut down cleanly instead of crashing', async (t) => {
+  const gateway = await startGateway(t, { stdinError: true });
+  const [code, signal] = await once(gateway.child, 'exit');
+  assert.equal(code, 0);
+  assert.equal(signal, null);
+});
+
+test('initialize without params still pins the session protocol version', async (t) => {
+  const gateway = await startGateway(t, {
+    hungInitialize: true, protocolVersion: '2024-11-05', initTimeout: 100,
+  });
+  const init = await gateway.call('initialize');
+  assert.equal(init.result.protocolVersion, '2025-06-18');
+  const switched = await gateway.call('tools/call', {
+    name: 'use_project', arguments: { project: gateway.project },
+  });
+  assert.equal(switched.result.isError, true);
+  assert.match(switched.result.content[0].text, /2024-11-05/);
 });
 
 test('no backend is spawned after shutdown', async (t) => {

@@ -20,7 +20,7 @@ MCP client  ──stdio──▶  laravel-boost-gateway  ──stdio──▶  p
 ## Why not one entry per project?
 
 It works, but every project adds its own process and its own copy of ~10 tools
-(`laravel-boost-folvia_*`, `laravel-boost-arven_*`, …). With a handful of
+(`laravel-boost-acme_*`, `laravel-boost-other_*`, …). With a handful of
 repositories and worktrees that is dozens of tools competing for context. The
 gateway keeps the control surface fixed at `boost_use_project` /
 `boost_status` regardless of how many projects you have.

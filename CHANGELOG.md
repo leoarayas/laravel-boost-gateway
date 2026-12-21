@@ -62,5 +62,8 @@
 - `BOOST_ROOTS=""` now means no roots (absolute paths and `ssh://` only).
 - Added a tag-driven release workflow that checks version/tag consistency,
   runs the suite, packs the tarball and publishes a GitHub release.
+- `stdin` errors shut down cleanly instead of crashing the process.
+- `initialize` without a params object still pins the session protocol version
+  for later switches, and the release action is pinned to a commit SHA.
 - Added `package.json`, metadata, CI matrix, `SECURITY.md`, `CONTRIBUTING.md`
   and unit/gateway regression tests.

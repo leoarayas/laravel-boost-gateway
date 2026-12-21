@@ -86,7 +86,7 @@ async function resolveProject(input) {
 
 const [, , command, ...args] = process.argv;
 
-/** `ssh://` aliases (for example `arven=ssh://alfred/repos/arven-app`). */
+/** `ssh://` aliases (for example `builder=ssh://builder/srv/acme`). */
 function remoteAliases() {
   return Object.entries(projectAliases())
     .map(([name, value]) => ({ name, remote: parseRemote(value) }))

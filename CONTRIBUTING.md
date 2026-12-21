@@ -12,7 +12,7 @@ The real-world smoke test needs a Laravel app with `laravel/boost` installed:
 ```bash
 node test/smoke.mjs ~/Sites/my-app
 node test/smoke.mjs ~/Sites/my-app ~/Sites/other-app
-node test/smoke.mjs ssh://alfred/repos/my-app
+node test/smoke.mjs ssh://builder/srv/my-app
 ```
 
 Guidelines:
