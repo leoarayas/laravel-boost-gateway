@@ -80,7 +80,7 @@ async function resolveProject(input) {
     const roots = projectRoots().join(', ') || '(none)';
     fail(`no Laravel project matches "${trimmed}" under ${roots}`);
   }
-  if (found.ambiguous) fail(`ambiguous "${trimmed}": ${found.ambiguous.join(', ')}`);
+  if (found.ambiguous) fail(`ambiguous "${trimmed}": ${found.ambiguous.join(', ')} (use an absolute path)`);
   return { dir: found.dir };
 }
 
@@ -104,10 +104,10 @@ function help() {
   console.log(`Laravel Boost gateway helper
 
   node boost.mjs list
-  node boost.mjs use <project|path|ssh://host/path>
+  node boost.mjs use <project|path|ssh://[user@]host[:port]/path>
   node boost.mjs status
 
-Variables: BOOST_STATE_DIR, BOOST_ROOTS (roots separated by "${delimiter}"), BOOST_PROJECT,
+Variables: BOOST_STATE_DIR, BOOST_ROOTS (roots separated by "${delimiter}"; replaces defaults), BOOST_PROJECT,
            BOOST_PHP, BOOST_SSH, BOOST_SSH_PHP, BOOST_SSH_PATH, BOOST_ALIASES`);
 }
 
@@ -132,7 +132,10 @@ if (command === 'list') {
 } else if (command === 'use') {
   if (!args[0]) fail('usage: node boost.mjs use <project>');
   const { dir, boostInstalled } = await resolveProject(args[0]);
-  writeState(dir);
+  if (writeState(dir)) {
+    console.error(`could not persist the pointer in ${STATE_FILE}; the project was not switched`);
+    process.exit(1);
+  }
   const remote = parseRemote(dir);
   console.log(`boost -> ${dir}${remote ? `  (ssh ${remote.host}${remote.port ? `:${remote.port}` : ''})` : ''}`);
   if (!(boostInstalled ?? hasBoost(dir))) {

@@ -33,12 +33,21 @@ test('parseRemote validates hosts, ports, IPv6 and spaced paths', () => {
   assert.equal(parseRemote('ssh://host'), null);
   assert.equal(parseRemote('ssh://host:0/app'), null);
   assert.equal(parseRemote('ssh://host:70000/app'), null);
+  assert.equal(parseRemote('ssh://host/%00app'), null);
+  assert.equal(parseRemote('ssh://host/%0aapp'), null);
 
   assert.equal(parseRemote('ssh://user@alfred/repos/app/').shorthand, 'ssh://user@alfred/repos/app');
   assert.equal(parseRemote('ssh://2001:db8::1/repos/app').host, '2001:db8::1');
   assert.equal(parseRemote('ssh://[2001:db8::1]/repos/app').host, '2001:db8::1');
   assert.equal(parseRemote('ssh://[2001:db8::1]:2222/repos/app').port, 2222);
   assert.equal(parseRemote('ssh://alfred:2222/repos/app').port, 2222);
+  assert.equal(parseRemote('ssh://deploy@example.test:2222/srv/app').destination, 'deploy@example.test');
+  assert.deepEqual(
+    sshArgs(parseRemote('ssh://deploy@example.test:2222/srv/app').destination, 'true', 2222).slice(-3),
+    ['--', 'deploy@example.test', 'true'],
+  );
+  assert.equal(parseRemote('ssh://[:]/srv/app'), null);
+  assert.equal(parseRemote('ssh://[not-ipv6]/srv/app'), null);
   assert.equal(parseRemote('SSH://alfred/repos/app').host, 'alfred');
   assert.equal(parseRemote('ssh://alfred/repos/my app').dir, '/repos/my app');
   assert.equal(parseRemote('ssh://alfred/repos/my%20app').dir, '/repos/my app');
@@ -110,11 +119,20 @@ test('findLocalProject resolves across roots and reports ambiguity', (t) => {
   laravelApp(rootB, 'alpha-two');
   const beta = laravelApp(rootA, 'beta');
   const gamma = laravelApp(rootB, '_wt-gamma');
+  const duplicateA = laravelApp(rootA, 'same');
+  const duplicateB = laravelApp(rootB, 'same');
 
+  assert.deepEqual(
+    findLocalProject('same', [rootA, rootB]).ambiguous.sort(),
+    [resolve(duplicateA), resolve(duplicateB)].sort(),
+  );
   assert.deepEqual(findLocalProject('beta', [rootA, rootB]), { dir: resolve(beta) });
   assert.deepEqual(findLocalProject('gamma', [rootA, rootB]), { dir: resolve(gamma) });
   assert.deepEqual(findLocalProject(beta, [rootA, rootB]), { dir: resolve(beta) });
-  assert.deepEqual(findLocalProject('alpha', [rootA, rootB]).ambiguous.sort(), ['alpha-one', 'alpha-two']);
+  assert.deepEqual(
+    findLocalProject('alpha', [rootA, rootB]).ambiguous.sort(),
+    [join(rootA, 'alpha-one'), join(rootB, 'alpha-two')].map((entry) => resolve(entry)).sort(),
+  );
   assert.equal(findLocalProject('', [rootA, rootB]), null);
   assert.equal(findLocalProject('   ', [rootA, rootB]), null);
   assert.equal(findLocalProject('..', [rootA, rootB]), null);
@@ -193,6 +211,7 @@ test('CLI rejects blank input, reports ambiguity, survives a bad root and honors
     env: { ...env, BOOST_STATE_DIR: stateFile },
     encoding: 'utf8',
   });
-  assert.equal(unwritable.status, 0, unwritable.stderr);
+  assert.equal(unwritable.status, 1);
+  assert.doesNotMatch(unwritable.stdout, /boost ->/);
   assert.match(unwritable.stderr, /could not persist/);
 });

@@ -32,10 +32,11 @@ gateway keeps the control surface fixed at `boost_use_project` /
 - PHP with `laravel/boost` installed **in each target project**:
   `composer require laravel/boost --dev && php artisan boost:install`.
 - On Windows: point at `php.exe`, not the `.bat` shim (Herd installs
-  `%USERPROFILE%\.config\herd\bin\phpXX\php.exe`). The gateway auto-detects
-  Herd/Laragon/XAMPP and picks an installed Herd version compatible with the
-  project's `composer.json`; `BOOST_PHP` overrides it. Otherwise it falls back
-  to `php` on `PATH`.
+  `%USERPROFILE%\.config\herd\bin\phpXX\php.exe`; Laragon uses
+  `C:\laragon\bin\php\php-*\php.exe`). The gateway auto-detects Herd/Laragon/
+  XAMPP and uses the `require.php` line in `composer.json` as a lower-bound
+  version hint (it does not solve arbitrary Composer constraints);
+  `BOOST_PHP` overrides it. Otherwise it falls back to `php` on `PATH`.
 - For `ssh://` projects: SSH key or agent authentication. The gateway uses
   `BatchMode=yes`, so a password prompt is not possible.
 
@@ -155,11 +156,12 @@ shell-quoted.
 | `BOOST_STATE_DIR` | `~/.mcpmux-boost` | Where `state.json` lives |
 | `BOOST_PROJECT` | — | Forces the initial project (wins over the state file); accepts a local path or `ssh://host/path` |
 | `BOOST_PHP` | auto-detected | PHP binary to run `artisan` with (local projects) |
-| `BOOST_ROOTS` | `~/Sites` + `~/repos` | Extra roots to search, separated by the OS path delimiter |
+| `BOOST_ROOTS` | `~/Sites` + `~/repos` | Roots to search, separated by the OS path delimiter; when set it **replaces** the defaults (and can restrict them) |
 | `BOOST_ALIASES` | — | `name=folder`, `name=ssh://host/path` pairs separated by `;` or newlines |
 | `BOOST_SSH` | OpenSSH on Windows, else `ssh` | `ssh` binary used for `ssh://` projects |
 | `BOOST_SSH_PHP` | `php` | PHP executable on the remote host |
 | `BOOST_SSH_PATH` | — | Directory prepended to the remote `PATH`; a leading `$HOME` expands remotely |
+| `BOOST_INITIALIZE_TIMEOUT_MS` | `30000` | Maximum time in milliseconds to initialize a local backend |
 | `BOOST_SSH_INITIALIZE_TIMEOUT_MS` | `30000` | Maximum time in milliseconds to initialize an SSH backend |
 | `BOOST_REQUEST_TIMEOUT_MS` | `180000` | Timeout for a forwarded Boost request; timed-out work is cancelled |
 | `BOOST_REMOTE_CACHE_MS` | `5000` | How long a remote `artisan`/`boost` probe is cached (`0` disables) |
@@ -187,9 +189,12 @@ the next reconnect starts from `BOOST_PROJECT` again. Use one or the other.
   (`BOOST_STATE_DIR` isolates them).
 - **stdio only.** The proxy speaks JSON-RPC over stdio; wrap it with any
   stdio↔HTTP bridge if a client needs HTTP.
-- Boost's `resources/*` and `prompts/*` are forwarded; server notifications
-  (for example `tools/list_changed`) are passed through, and server-initiated
-  requests (roots, sampling) are relayed both ways.
+- Boost's `resources/*` and `prompts/*` are forwarded when the attached backend
+  advertises them at `initialize`; a cold start without a backend can only
+  advertise `tools`, so reconnect after attaching if you need those
+  capabilities. Server notifications (for example `tools/list_changed`) are
+  passed through, and server-initiated requests (roots, sampling) are relayed
+  both ways, including cancellation.
 - Switching to the project that is already attached is a no-op.
 
 ## Security
@@ -232,10 +237,10 @@ SSH quoting and the CLI on Linux, macOS and Windows in CI.
 
 | Symptom | Cause / fix |
 |---|---|
-| `tools/list` only returns `use_project` and `status` | No project attached yet. Call `use_project` (or `boost-gateway use`). If a hub cached the short list after a cold start, bounce the server once. |
+| `tools/list` only returns `use_project` and `status` | No project attached yet. Call `use_project` (or `boost-gateway use`). |
 | `status` shows `boostInstalled: false` | That project has no `vendor/laravel/boost`: `composer require laravel/boost --dev && php artisan boost:install`. |
 | `No Laravel project found` | No `artisan` in the resolved path. Pass an absolute path, or add the root to `BOOST_ROOTS`. |
-| `Ambiguous project "x"` | Several folders share the prefix. Use the full folder name; the error lists the matches. |
+| `Ambiguous project "x"` | Several folders share the prefix or name. Use a full folder name or an absolute path; the error lists the matches. |
 | `Invalid SSH project` | Expected `ssh://[user@]host[:port]/absolute/path`. Ports and bracketed IPv6 are supported. |
 | `Could not spawn php` / `no php binary found` | Set `BOOST_PHP` (on Windows: `...\herd\bin\php84\php.exe`, not the `.bat` shim). For `ssh://` projects set `BOOST_SSH_PHP` and, if needed, `BOOST_SSH_PATH`. |
 | Every call times out when the project is on `R:\` (an SMB share) | PHP over SMB takes ~60 s to boot `artisan`. Use `ssh://<host>/<path>` to run Boost on the machine that owns the disk. |

@@ -55,7 +55,7 @@ async function mockSsh() {
           });
         } else if (request.id !== undefined && host !== 'hung') {
           const result = request.method === 'initialize'
-            ? { serverInfo: { name: host, version: '1' } }
+            ? { protocolVersion: '2025-06-18', serverInfo: { name: host, version: '1' } }
             : { tools: [{ name: host }] };
           rpc.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\n');
         }
@@ -127,10 +127,12 @@ test('SSH project switches stay responsive and preserve the backend on failure',
   const switching = select('slow');
   await started;
   const ping = request('ping');
+  const statusDuringSwitch = request('tools/call', { name: 'status' });
   assert.deepEqual((await ping.reply).result, {});
   assert.equal(await toolsContain('active'), true);
   child.send('finish probe');
   assert.equal((await switching.reply).result.isError, undefined);
+  assert.equal(JSON.parse((await statusDuringSwitch.reply).result.content[0].text).switching, true);
   assert.ok(replyOrder.indexOf(ping.id) < replyOrder.indexOf(switching.id));
 
   const statusStarted = new Promise((resolve) => { probeStarted = resolve; });
@@ -141,6 +143,7 @@ test('SSH project switches stay responsive and preserve the backend on failure',
   child.send('finish probe');
   const payload = JSON.parse((await status.reply).result.content[0].text);
   assert.equal(payload.boostInstalled, true);
+  assert.equal(payload.switching, false);
   assert.equal(payload.project, 'ssh://slow/repos/app');
   assert.ok(replyOrder.indexOf(statusPing.id) < replyOrder.indexOf(status.id));
 

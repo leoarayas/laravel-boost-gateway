@@ -16,8 +16,10 @@ Practical rules:
 
 - Use `ssh://` only with hosts you control; SSH uses `BatchMode=yes`, so key
   or agent authentication is required (a password prompt is not possible).
-- Keep the configured roots (`BOOST_ROOTS`, `~/Sites`, `~/repos`) small.
-  `use_project` rejects relative traversal such as `../other`.
+- Keep the configured roots (`BOOST_ROOTS`) small. When `BOOST_ROOTS` is set
+  it replaces the defaults (`~/Sites`, `~/repos`), so it can restrict lookup.
+  `use_project` rejects relative traversal such as `../other`, but an absolute
+  path is intentionally accepted and can point outside the roots.
 - `BOOST_SSH_PATH` and `BOOST_SSH_PHP` are operator configuration, not
   secrets. They are shell-quoted before being sent to the remote host.
 - `state.json` stores only the active project path. It contains no secrets.

@@ -18,5 +18,19 @@
   detection, blank-input rejection and no relative traversal.
 - Atomic state writes, remote probe cache, line-size limits, EPIPE handling
   and SIGKILL escalation.
+- `ssh://user@host` now uses the configured user for probes and the backend.
+- The backend's negotiated MCP protocol version is validated and exposed to
+  the client, and reused for restarts and switches.
+- Cancellation is translated in both directions, including server-initiated
+  requests.
+- Capabilities are no longer invented when the backend only advertises tools.
+- `boost-gateway use` exits non-zero when the pointer cannot be written.
+- Ambiguous projects report full paths; malformed IPv6 and encoded control
+  characters are rejected; Laragon versioned PHP directories are detected.
+- Requests pipelined before `initialize` replies wait for the backend instead
+  of returning a control-only tool list.
+- `BOOST_ROOTS`, when set, replaces the default roots (so it can restrict
+  them); local backends use `BOOST_INITIALIZE_TIMEOUT_MS` (30 s) for switches.
+- Server-initiated requests and remote probe caches are bounded.
 - Added `package.json`, metadata, CI matrix, `SECURITY.md`, `CONTRIBUTING.md`
   and unit/gateway regression tests.

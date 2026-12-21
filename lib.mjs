@@ -11,6 +11,7 @@
  */
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
+import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 
@@ -19,7 +20,11 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path';
 // the line-oriented remote command.
 const REMOTE_PATTERN = /^ssh:\/\/([^/\s]+)(\/[^\0\r\n]*)$/i;
 const HOSTNAME_PATTERN = /^(?!-)[\w.-]+$/;
-const IPV6_PATTERN = /^[\da-f:]+(?:%[\w.-]+)?$/i;
+
+function validIpv6(value) {
+  const [address] = value.split('%');
+  return isIPv6(address);
+}
 
 /** RFC 3986 authority: `[user@]host[:port]`, with bracketed IPv6. */
 function parseAuthority(authority) {
@@ -37,7 +42,7 @@ function parseAuthority(authority) {
     const end = authority.indexOf(']');
     if (end === -1) return null;
     host = authority.slice(1, end);
-    if (!/^[\da-f:]+(?:%[\w.-]+)?$/i.test(host)) return null;
+    if (!validIpv6(host)) return null;
     const rest = authority.slice(end + 1);
     if (rest) {
       if (!/^:\d{1,5}$/.test(rest)) return null;
@@ -53,7 +58,11 @@ function parseAuthority(authority) {
       // Unbracketed IPv6 has no port (RFC 3986 requires brackets for that).
       host = authority;
     }
-    if (!HOSTNAME_PATTERN.test(host) && !IPV6_PATTERN.test(host)) return null;
+    if (host.includes(':')) {
+      if (!validIpv6(host)) return null;
+    } else if (!HOSTNAME_PATTERN.test(host)) {
+      return null;
+    }
   }
 
   if (port !== null && (port < 1 || port > 65535)) return null;
@@ -74,6 +83,7 @@ export function parseRemote(spec) {
   } catch {
     /* keep the literal path when it is not valid percent-encoding */
   }
+  if (/[\0\r\n]/.test(dir)) return null;
   dir = dir.replace(/\/+$/, '') || '/';
 
   const hostPart = authority.host.includes(':') ? `[${authority.host}]` : authority.host;
@@ -83,6 +93,7 @@ export function parseRemote(spec) {
     host: authority.host,
     port: authority.port,
     user: authority.user,
+    destination: userPart ? `${userPart}${authority.host}` : authority.host,
     dir,
     shorthand: `ssh://${userPart}${hostPart}${portPart}${dir}`,
   };
@@ -135,7 +146,7 @@ export async function remoteProjectInfo(remote, { signal } = {}) {
   const artisan = shellQuote(`${remote.dir}/artisan`);
   const boost = shellQuote(`${remote.dir}/vendor/laravel/boost`);
   const command = `test -f ${artisan} && echo artisan; test -d ${boost} && echo boost; true`;
-  const result = await runRemote(remote.host, command, signal, remote.port);
+  const result = await runRemote(remote.destination, command, signal, remote.port);
   const lines = result.ok ? result.stdout.split(/\r?\n/) : [];
   return {
     reachable: result.ok,
@@ -187,13 +198,15 @@ export function projectAliases(env = process.env) {
   return Object.assign(Object.create(null), Object.fromEntries(pairs));
 }
 
-/** Directories searched for Laravel projects, de-duplicated and existing. */
+/**
+ * Directories searched for Laravel projects, de-duplicated and existing.
+ * `BOOST_ROOTS` replaces the default roots (so it can also restrict them).
+ */
 export function projectRoots(env = process.env) {
-  const roots = [
-    ...(env.BOOST_ROOTS ? env.BOOST_ROOTS.split(delimiter) : []),
-    join(homedir(), 'Sites'),
-    join(homedir(), 'repos'),
-  ].filter((root) => {
+  const roots = (env.BOOST_ROOTS
+    ? env.BOOST_ROOTS.split(delimiter)
+    : [join(homedir(), 'Sites'), join(homedir(), 'repos')]
+  ).filter((root) => {
     try {
       return statSync(root).isDirectory();
     } catch {
@@ -264,11 +277,11 @@ export function findLocalProject(input, roots = projectRoots()) {
   for (const name of [expanded, `_wt-${expanded}`, `wt-${expanded}`]) {
     const matches = all.filter((project) => project.name === name);
     if (matches.length === 1) return { dir: matches[0].dir };
-    if (matches.length > 1) return { ambiguous: matches.map((project) => project.name) };
+    if (matches.length > 1) return { ambiguous: matches.map((project) => project.dir) };
   }
 
   const partial = all.filter((project) => project.name.startsWith(expanded));
   if (partial.length === 1) return { dir: partial[0].dir };
-  if (partial.length > 1) return { ambiguous: partial.map((project) => project.name) };
+  if (partial.length > 1) return { ambiguous: partial.map((project) => project.dir) };
   return null;
 }

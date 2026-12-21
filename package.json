@@ -13,7 +13,9 @@
     "boost.mjs",
     "README.md",
     "LICENSE",
-    "SECURITY.md"
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "test": "node --test test/ssh.mjs test/unit.mjs test/gateway.mjs",

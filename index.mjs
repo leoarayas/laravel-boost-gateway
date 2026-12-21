@@ -20,7 +20,8 @@
  *   BOOST_SSH         ssh binary (default: OpenSSH on Windows, else `ssh`)
  *   BOOST_SSH_PHP     remote php command for `ssh://` projects (default: `php`)
  *   BOOST_SSH_PATH    remote PATH prepend for that php (default: none)
- *   BOOST_SSH_INITIALIZE_TIMEOUT_MS  time to initialize an SSH backend during a switch
+ *   BOOST_INITIALIZE_TIMEOUT_MS      time to initialize a local backend (default: 30000)
+ *   BOOST_SSH_INITIALIZE_TIMEOUT_MS  time to initialize an SSH backend (default: 30000)
  *   BOOST_REQUEST_TIMEOUT_MS         forwarded request timeout (default: 180000)
  *   BOOST_REMOTE_CACHE_MS            remote probe cache (default: 5000, 0 disables)
  */
@@ -48,7 +49,8 @@ function envInt(name, fallback) {
 }
 
 const REQUEST_TIMEOUT_MS = envInt('BOOST_REQUEST_TIMEOUT_MS', 180_000);
-const SSH_INITIALIZE_TIMEOUT_MS = envInt('BOOST_SSH_INITIALIZE_TIMEOUT_MS', 30_000);
+const INITIALIZE_TIMEOUT_MS = envInt('BOOST_INITIALIZE_TIMEOUT_MS', 30_000);
+const SSH_INITIALIZE_TIMEOUT_MS = envInt('BOOST_SSH_INITIALIZE_TIMEOUT_MS', INITIALIZE_TIMEOUT_MS);
 const REMOTE_CACHE_MS = Number.isFinite(Number(process.env.BOOST_REMOTE_CACHE_MS))
   ? Math.max(0, Number(process.env.BOOST_REMOTE_CACHE_MS))
   : 5_000;
@@ -146,36 +148,57 @@ function phpVersionHint(dir) {
   }
 }
 
-/** Laravel Herd keeps one folder per PHP version; pick a compatible one. */
-function herdPhp(dir) {
-  const bin = join(homedir(), '.config', 'herd', 'bin');
+function versionScore(name) {
+  const dotted = name.match(/(\d+)\.(\d+)/);
+  if (dotted) return Number(dotted[1]) * 1000 + Number(dotted[2]);
+  const digits = name.match(/(\d+)/)?.[1];
+  if (!digits) return 0;
+  // php84 -> 8.4, php10 -> 10.0
+  return digits.length === 1
+    ? Number(digits) * 1000
+    : Number(digits.slice(0, -1)) * 1000 + Number(digits.slice(-1));
+}
+
+/** Herd/Laragon keep one folder per PHP version; pick a compatible one. */
+function versionedPhp(base, executableName = 'php.exe') {
   let entries;
   try {
-    entries = readdirSync(bin, { withFileTypes: true });
+    entries = readdirSync(base, { withFileTypes: true });
   } catch {
     return null;
   }
   const installed = entries
-    .filter((entry) => entry.isDirectory() && /^php\d+$/i.test(entry.name))
-    .map((entry) => {
-      const digits = entry.name.match(/\d+/)?.[0] ?? '';
-      return {
-        name: entry.name,
-        version: Number(digits),
-        executable: join(bin, entry.name, 'php.exe'),
-      };
-    })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => ({
+      name: entry.name,
+      version: versionScore(entry.name),
+      executable: join(base, entry.name, executableName),
+    }))
     .filter((entry) => entry.version > 0 && existsSync(entry.executable))
     .sort((a, b) => a.version - b.version);
   if (installed.length === 0) return null;
+  return installed;
+}
 
+function choosePhp(dir, base) {
+  const installed = versionedPhp(base);
+  if (!installed) return null;
   const hint = phpVersionHint(dir);
   if (hint) {
-    const wanted = Number(hint.replace('.', ''));
+    const [major, minor] = hint.split('.').map(Number);
+    const wanted = major * 1000 + minor;
     const compatible = installed.find((entry) => entry.version >= wanted);
     if (compatible) return compatible.executable;
   }
   return installed[installed.length - 1].executable;
+}
+
+function herdPhp(dir) {
+  return choosePhp(dir, join(homedir(), '.config', 'herd', 'bin'));
+}
+
+function laragonPhp(dir) {
+  return choosePhp(dir, 'C:\\laragon\\bin\\php');
 }
 
 function detectPhp(dir) {
@@ -183,6 +206,7 @@ function detectPhp(dir) {
   if (process.platform === 'win32') {
     return (
       herdPhp(dir) ??
+      laragonPhp(dir) ??
       ['C:\\laragon\\bin\\php\\php.exe', 'C:\\xampp\\php\\php.exe'].find((path) => existsSync(path)) ??
       'php'
     );
@@ -228,7 +252,7 @@ async function resolveProject(input) {
     };
   }
   if (found.ambiguous) {
-    return { error: `Ambiguous project "${trimmed}": ${found.ambiguous.join(', ')}. Use the full folder name.` };
+    return { error: `Ambiguous project "${trimmed}": ${found.ambiguous.join(', ')}. Use an absolute path.` };
   }
   return { dir: found.dir };
 }
@@ -240,6 +264,9 @@ async function cachedRemoteInfo(remote) {
   const cached = remoteInfoCache.get(remote.shorthand);
   if (cached && REMOTE_CACHE_MS > 0 && Date.now() - cached.at < REMOTE_CACHE_MS) return cached.info;
   const info = await remoteProjectInfo(remote, { signal: shutdown.signal });
+  if (remoteInfoCache.size >= 100) {
+    remoteInfoCache.delete(remoteInfoCache.keys().next().value);
+  }
   remoteInfoCache.set(remote.shorthand, { at: Date.now(), info });
   return info;
 }
@@ -254,7 +281,10 @@ let phpPath = null;
 let childReady = false;
 let childInfo = null;
 let clientInitParams = null;
-let initialized = false;
+let initializeStarted = false;
+let initializeComplete = false;
+let resolveClientReady = () => {};
+const clientReadyPromise = new Promise((resolve) => { resolveClientReady = resolve; });
 let childInitPromise = null;
 let switchingChild = null;
 let nextMessageId = 0;
@@ -321,21 +351,26 @@ function spawnChild(dir) {
   let spawned;
   let php;
 
-  if (remote) {
-    php = process.env.BOOST_SSH_PHP || 'php';
-    log(`spawning boost over ssh for ${remote.shorthand} using ${php}`);
-    spawned = spawn(sshBinary(), sshArgs(remote.host, remoteBoostCommand(remote.dir), remote.port), {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-  } else {
-    php = detectPhp(dir);
-    log(`spawning boost for ${dir} using ${php}`);
-    spawned = spawn(php, [join(dir, 'artisan'), 'boost:mcp'], {
-      cwd: dir,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+  try {
+    if (remote) {
+      php = process.env.BOOST_SSH_PHP || 'php';
+      log(`spawning boost over ssh for ${remote.shorthand} using ${php}`);
+      spawned = spawn(sshBinary(), sshArgs(remote.destination, remoteBoostCommand(remote.dir), remote.port), {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } else {
+      php = detectPhp(dir);
+      log(`spawning boost for ${dir} using ${php}`);
+      spawned = spawn(php, [join(dir, 'artisan'), 'boost:mcp'], {
+        cwd: dir,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    }
+  } catch (err) {
+    log(`could not spawn ${remote ? 'ssh' : php}: ${err.message}`);
+    return null;
   }
 
   let stdoutBuffer = '';
@@ -378,7 +413,7 @@ function spawnChild(dir) {
 
 function onChildData(chunk, buffer, proc) {
   let pendingBuffer = buffer + chunk;
-  if (pendingBuffer.length > MAX_MESSAGE_BYTES && pendingBuffer.indexOf('\n') === -1) {
+  if (Buffer.byteLength(pendingBuffer) > MAX_MESSAGE_BYTES && pendingBuffer.indexOf('\n') === -1) {
     log(`backend sent more than ${MAX_MESSAGE_BYTES} bytes without a newline; stopping it`);
     stopChild(proc);
     return '';
@@ -389,8 +424,8 @@ function onChildData(chunk, buffer, proc) {
     const line = pendingBuffer.slice(0, index).trim();
     pendingBuffer = pendingBuffer.slice(index + 1);
     if (!line) continue;
-    if (line.length > MAX_MESSAGE_BYTES) {
-      log(`backend sent an oversized JSON-RPC message (${line.length} bytes); stopping it`);
+    if (Buffer.byteLength(line) > MAX_MESSAGE_BYTES) {
+      log(`backend sent an oversized JSON-RPC message (${Buffer.byteLength(line)} bytes); stopping it`);
       stopChild(proc);
       return '';
     }
@@ -433,6 +468,11 @@ function onChildMessage(msg, proc) {
   }
 
   if (msg.id === undefined) {
+    if (msg.method === 'notifications/cancelled') {
+      const translated = translateBackendCancellation(msg, proc);
+      if (translated && child === proc) send(translated);
+      return;
+    }
     // Server-initiated notification (tools/list_changed, progress, logs...).
     if (typeof msg.method === 'string' && child === proc) send(msg);
     return;
@@ -441,6 +481,15 @@ function onChildMessage(msg, proc) {
   if (typeof msg.method === 'string') {
     // Server-initiated request (roots/list, sampling/createMessage...).
     // Relay it with a gateway-owned id and route the client's response back.
+    if (child !== proc) return;
+    if (serverRequests.size >= 1_000) {
+      writeChild({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32000, message: 'Too many pending server-initiated requests.' },
+      }, proc);
+      return;
+    }
     nextServerRequestId += 1;
     const proxyId = `boost-gw-srv-${process.pid}-${nextServerRequestId}`;
     serverRequests.set(proxyId, { proc, originalId: msg.id });
@@ -469,7 +518,7 @@ function failAllPending(proc, message) {
 }
 
 function initializeTimeout(dir) {
-  return parseRemote(dir) ? SSH_INITIALIZE_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
+  return parseRemote(dir) ? SSH_INITIALIZE_TIMEOUT_MS : INITIALIZE_TIMEOUT_MS;
 }
 
 async function initializeChild(proc, timeout) {
@@ -570,18 +619,63 @@ async function forward(id, method, params, transform) {
 function cancelForward(params) {
   const clientId = params?.requestId;
   if (clientId === undefined) return;
+
   const internalId = clientRequests.get(clientId);
-  if (!internalId) return;
-  const entry = pending.get(internalId);
-  clientRequests.delete(clientId);
-  pending.delete(internalId);
-  if (!entry) return;
-  clearTimeout(entry.timer);
-  writeChild({
-    jsonrpc: '2.0',
-    method: 'notifications/cancelled',
-    params: { ...(params ?? {}), requestId: internalId },
-  }, entry.proc);
+  if (internalId) {
+    const entry = pending.get(internalId);
+    clientRequests.delete(clientId);
+    pending.delete(internalId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    writeChild({
+      jsonrpc: '2.0',
+      method: 'notifications/cancelled',
+      params: { ...(params ?? {}), requestId: internalId },
+    }, entry.proc);
+    return;
+  }
+
+  // The client is cancelling a server-initiated request it received through
+  // this gateway; translate the proxy id back to Boost's original id.
+  const serverRequest = serverRequests.get(clientId);
+  if (serverRequest) {
+    serverRequests.delete(clientId);
+    writeChild({
+      jsonrpc: '2.0',
+      method: 'notifications/cancelled',
+      params: { ...(params ?? {}), requestId: serverRequest.originalId },
+    }, serverRequest.proc);
+  }
+}
+
+/** Translate a cancellation coming from Boost to the client-facing id. */
+function translateBackendCancellation(msg, proc) {
+  const requestId = msg.params?.requestId;
+  if (requestId === undefined) return null;
+
+  const forwarded = pending.get(requestId);
+  if (forwarded?.proc === proc && !forwarded.internal) {
+    pending.delete(requestId);
+    clientRequests.delete(forwarded.clientId);
+    clearTimeout(forwarded.timer);
+    return {
+      ...msg,
+      params: { ...(msg.params ?? {}), requestId: forwarded.clientId },
+    };
+  }
+
+  for (const [proxyId, serverRequest] of serverRequests) {
+    if (serverRequest.proc === proc && serverRequest.originalId === requestId) {
+      serverRequests.delete(proxyId);
+      return {
+        ...msg,
+        params: { ...(msg.params ?? {}), requestId: proxyId },
+      };
+    }
+  }
+
+  log(`ignoring cancellation for unknown backend request ${JSON.stringify(requestId)}`);
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +747,11 @@ async function handleUseProject(args) {
   switchingChild = backend.proc;
   try {
     const result = await initializeChild(backend.proc, initializeTimeout(dir));
+    const backendVersion = backendProtocolVersion(result);
+    if (clientInitParams?.protocolVersion && backendVersion !== clientInitParams.protocolVersion) {
+      throw new Error(`it speaks MCP ${backendVersion}, the session negotiated ${clientInitParams.protocolVersion}`);
+    }
+    rememberProtocolVersion(backendVersion);
     attachChild(dir, backend, result.serverInfo ?? null);
   } catch (err) {
     stopChild(backend.proc);
@@ -689,11 +788,11 @@ async function resolveInitialTarget() {
 }
 
 function gatewayCapabilities(backend = {}) {
+  // Only augment what the backend actually offered: empty resources/prompts
+  // objects would advertise capabilities the backend never claimed.
   return {
     ...backend,
     tools: { ...(backend.tools ?? {}), listChanged: true },
-    resources: { ...(backend.resources ?? {}) },
-    prompts: { ...(backend.prompts ?? {}) },
   };
 }
 
@@ -719,6 +818,24 @@ function negotiateProtocolVersion(requested) {
   return SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : SUPPORTED_PROTOCOL_VERSIONS[0];
 }
 
+function backendProtocolVersion(result) {
+  const version = result?.protocolVersion;
+  if (!SUPPORTED_PROTOCOL_VERSIONS.includes(version)) {
+    throw new Error(`Laravel Boost negotiated unsupported protocol version ${JSON.stringify(version)}.`);
+  }
+  return version;
+}
+
+function rememberProtocolVersion(version) {
+  clientInitParams = clientInitParams
+    ? { ...clientInitParams, protocolVersion: version }
+    : {
+      protocolVersion: version,
+      capabilities: {},
+      clientInfo: { name: SERVER_NAME, version: VERSION },
+    };
+}
+
 function controlOnly(version, note = '') {
   return {
     protocolVersion: version,
@@ -728,44 +845,57 @@ function controlOnly(version, note = '') {
   };
 }
 
+function markClientReady() {
+  if (initializeComplete) return;
+  initializeComplete = true;
+  resolveClientReady();
+}
+
 async function handleInitialize(id, params) {
-  if (initialized) return replyError(id, -32600, 'Already initialized.');
-  initialized = true;
   const version = negotiateProtocolVersion(params?.protocolVersion);
-  clientInitParams = params && typeof params === 'object' ? { ...params, protocolVersion: version } : null;
-  const resolvedProject = await resolveInitialTarget();
-
-  if (!resolvedProject) {
-    stopChild();
-    target = null;
-    log('no project attached; serving control tools only');
-    return reply(id, controlOnly(version));
-  }
-
-  const backend = spawnChild(resolvedProject.dir);
-  if (!backend) {
-    target = null;
-    return reply(id, controlOnly(version, 'Could not spawn php; set BOOST_PHP or BOOST_SSH_PHP.'));
-  }
-
   try {
-    const result = await initializeChild(backend.proc, initializeTimeout(resolvedProject.dir));
-    attachChild(resolvedProject.dir, backend, result.serverInfo ?? null);
-    return reply(id, {
-      ...result,
-      protocolVersion: version,
-      capabilities: gatewayCapabilities(result.capabilities),
-      serverInfo: { name: SERVER_NAME, version: VERSION },
-      instructions: instructionsFor(result),
-    });
-  } catch (err) {
-    stopChild(backend.proc);
-    target = null;
-    log(`could not start Laravel Boost for ${resolvedProject.dir}: ${err.message}`);
-    return reply(id, controlOnly(
-      version,
-      `Could not start Laravel Boost for ${resolvedProject.dir}: ${err.message}. Fix the backend or call use_project with another project.`,
-    ));
+    clientInitParams = params && typeof params === 'object' ? { ...params, protocolVersion: version } : null;
+    const resolvedProject = await resolveInitialTarget();
+
+    if (!resolvedProject) {
+      stopChild();
+      target = null;
+      log('no project attached; serving control tools only');
+      return reply(id, controlOnly(version));
+    }
+
+    const backend = spawnChild(resolvedProject.dir);
+    if (!backend) {
+      target = null;
+      return reply(id, controlOnly(version, 'Could not spawn php; set BOOST_PHP or BOOST_SSH_PHP.'));
+    }
+
+    switchingChild = backend.proc;
+    try {
+      const result = await initializeChild(backend.proc, initializeTimeout(resolvedProject.dir));
+      const backendVersion = backendProtocolVersion(result);
+      rememberProtocolVersion(backendVersion);
+      attachChild(resolvedProject.dir, backend, result.serverInfo ?? null);
+      return reply(id, {
+        ...result,
+        protocolVersion: backendVersion,
+        capabilities: gatewayCapabilities(result.capabilities),
+        serverInfo: { name: SERVER_NAME, version: VERSION },
+        instructions: instructionsFor(result),
+      });
+    } catch (err) {
+      stopChild(backend.proc);
+      target = null;
+      log(`could not start Laravel Boost for ${resolvedProject.dir}: ${err.message}`);
+      return reply(id, controlOnly(
+        version,
+        `Could not start Laravel Boost for ${resolvedProject.dir}: ${err.message}. Fix the backend or call use_project with another project.`,
+      ));
+    } finally {
+      switchingChild = null;
+    }
+  } finally {
+    markClientReady();
   }
 }
 
@@ -791,6 +921,10 @@ function onClientMessage(msg) {
     if (pendingProjectOperations > 0) {
       return replyError(id, -32000, 'Laravel Boost is changing projects. Retry initialize after the change completes.');
     }
+    if (initializeStarted) {
+      return replyError(id, -32600, 'Already initialized.');
+    }
+    initializeStarted = true;
     queueProjectOperation(() => handleInitialize(id, params)).catch((err) => replyError(id, -32603, err.message));
     return;
   }
@@ -804,6 +938,27 @@ function onClientMessage(msg) {
     if (id !== undefined) reply(id, {});
     return;
   }
+
+  if (!initializeComplete) {
+    if (!initializeStarted) {
+      if (id !== undefined) replyError(id, -32002, 'Server not initialized.');
+      return;
+    }
+    // Initialize is still running: queue this request instead of answering
+    // with the control-only tool list or a spurious "no project" error.
+    if (id !== undefined) {
+      clientReadyPromise
+        .then(() => handleReadyMessage(msg))
+        .catch((err) => replyError(id, -32603, err.message));
+    }
+    return;
+  }
+
+  handleReadyMessage(msg);
+}
+
+function handleReadyMessage(msg) {
+  const { id, method, params } = msg;
 
   if (method === 'tools/list') {
     if (!target) {
@@ -867,8 +1022,8 @@ process.stdin.on('data', (chunk) => {
     const line = stdinBuffer.slice(0, index).trim();
     stdinBuffer = stdinBuffer.slice(index + 1);
     if (!line) continue;
-    if (line.length > MAX_MESSAGE_BYTES) {
-      log(`client sent an oversized message (${line.length} bytes); ignoring it`);
+    if (Buffer.byteLength(line) > MAX_MESSAGE_BYTES) {
+      log(`client sent an oversized message (${Buffer.byteLength(line)} bytes); ignoring it`);
       replyError(null, -32600, 'Message too large.');
       continue;
     }
@@ -887,7 +1042,7 @@ process.stdin.on('data', (chunk) => {
       if (msg?.id !== undefined) replyError(msg.id, -32603, `internal error: ${err.message}`);
     }
   }
-  if (stdinBuffer.length > MAX_MESSAGE_BYTES) {
+  if (Buffer.byteLength(stdinBuffer) > MAX_MESSAGE_BYTES) {
     log(`client sent more than ${MAX_MESSAGE_BYTES} bytes without a newline; dropping it`);
     stdinBuffer = '';
     replyError(null, -32600, 'Message too large.');

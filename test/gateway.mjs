@@ -72,8 +72,10 @@ async function installMock() {
           } else if (msg.method === 'initialize') {
             initialized = true;
             reply(msg.id, {
+              protocolVersion: process.env.MOCK_PROTOCOL_VERSION || msg.params?.protocolVersion || '2025-06-18',
               serverInfo: { name: 'mock-boost', version: '9.9.9' },
-              capabilities: { tools: { listChanged: false }, resources: {} },
+              // Only tools: the gateway must not invent resources/prompts.
+              capabilities: { tools: { listChanged: false } },
             });
           } else if (msg.method === 'notifications/initialized') {
             /* expected after initialize */
@@ -113,6 +115,13 @@ async function installMock() {
         jsonrpc: '2.0', id: message.id, method: message.method, params: message.params ?? {},
       }) + '\n');
     }
+    if (message?.type === 'backendCancel' && current) {
+      current.rpc.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: message.id, reason: 'backend cancelled' },
+      }) + '\n');
+    }
     if (message?.type === 'finishHeld') {
       const entry = held.get(message.id);
       if (entry) {
@@ -137,7 +146,7 @@ function makeProject(t) {
   return { project, stateDir };
 }
 
-async function startGateway(t) {
+async function startGateway(t, { protocolVersion, requestTimeout } = {}) {
   const { project, stateDir } = makeProject(t);
   const loader = 'data:text/javascript,' + encodeURIComponent('await (' + installMock.toString() + ')()');
   const child = spawn(process.execPath, ['--import', loader, gateway], {
@@ -149,7 +158,8 @@ async function startGateway(t) {
       BOOST_ROOTS: '',
       BOOST_ALIASES: '',
       BOOST_PHP: 'node',
-      BOOST_REQUEST_TIMEOUT_MS: '5000',
+      BOOST_REQUEST_TIMEOUT_MS: String(requestTimeout ?? 5_000),
+      ...(protocolVersion ? { MOCK_PROTOCOL_VERSION: protocolVersion } : {}),
     },
   });
 
@@ -204,6 +214,22 @@ async function startGateway(t) {
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
   }
 
+  function waitForMessage(filter, timeout = 2_000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        clearInterval(poll);
+        reject(new Error('client message timed out'));
+      }, timeout);
+      const poll = setInterval(() => {
+        const found = inbox.find(filter);
+        if (!found) return;
+        clearTimeout(timer);
+        clearInterval(poll);
+        resolve(found);
+      }, 10);
+    });
+  }
+
   function waitForEvent(filter, timeout = 3_000) {
     const existing = events.find(filter);
     if (existing) return Promise.resolve(existing);
@@ -222,7 +248,7 @@ async function startGateway(t) {
     });
   }
 
-  return { child, events, inbox, request, call, notify, waitForEvent, project };
+  return { child, events, inbox, request, call, notify, waitForEvent, waitForMessage, project };
 }
 
 async function initialize(gateway, protocolVersion = '2025-06-18') {
@@ -304,16 +330,7 @@ test('server-initiated requests reach the client and responses reach the backend
   await initialize(gateway);
 
   gateway.child.send({ type: 'serverRequest', id: 99, method: 'roots/list' });
-  const request = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('server request not relayed')), 2_000);
-    const poll = setInterval(() => {
-      const found = gateway.inbox.find((message) => message.method === 'roots/list');
-      if (!found) return;
-      clearTimeout(timer);
-      clearInterval(poll);
-      resolve(found);
-    }, 10);
-  });
+  const request = await gateway.waitForMessage((message) => message.method === 'roots/list');
   assert.ok(String(request.id).startsWith('boost-gw-srv-'));
 
   gateway.child.stdin.write(JSON.stringify({
@@ -323,14 +340,52 @@ test('server-initiated requests reach the client and responses reach the backend
   assert.equal(response.id, 99);
 });
 
-test('initialize is negotiated, identity stays stable and a second initialize is rejected', async (t) => {
+test('cancellation is translated in both directions', async (t) => {
+  const gateway = await startGateway(t);
+  await initialize(gateway);
+
+  // Client cancels a server-initiated request: the backend sees its own id.
+  gateway.child.send({ type: 'serverRequest', id: 99, method: 'roots/list' });
+  const serverRequest = await gateway.waitForMessage((message) => message.method === 'roots/list');
+  gateway.notify('notifications/cancelled', { requestId: serverRequest.id });
+  const serverCancelled = await gateway.waitForEvent((event) => (
+    event.type === 'request'
+    && event.method === 'notifications/cancelled'
+    && event.params.requestId === 99
+  ));
+  assert.equal(serverCancelled.params.requestId, 99);
+
+  // Backend cancels a forwarded request: the client sees its own id.
+  const held = gateway.waitForEvent((event) => event.type === 'held');
+  gateway.request(77, 'resources/read', { uri: 'boost://x' }).catch(() => {});
+  const request = await held;
+  gateway.child.send({ type: 'backendCancel', id: request.id });
+  const clientCancelled = await gateway.waitForMessage((message) => (
+    message.method === 'notifications/cancelled' && message.params.requestId === 77
+  ));
+  assert.equal(clientCancelled.params.requestId, 77);
+});
+
+test('initialize is negotiated, capabilities are honest and a second initialize is rejected', async (t) => {
   const gateway = await startGateway(t);
   const init = await initialize(gateway, '1999-01-01');
   assert.equal(init.result.protocolVersion, '2025-06-18');
   assert.equal(init.result.capabilities.tools.listChanged, true);
+  assert.equal(init.result.capabilities.resources, undefined);
+  assert.equal(init.result.capabilities.prompts, undefined);
 
   const second = await gateway.call('initialize', { protocolVersion: '2025-06-18' });
   assert.equal(second.error.code, -32600);
+});
+
+test('the backend version chosen at initialize is what the client sees', async (t) => {
+  const gateway = await startGateway(t, { protocolVersion: '2024-11-05' });
+  const init = await gateway.call('initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'gateway-test', version: '1' },
+  });
+  assert.equal(init.result.protocolVersion, '2024-11-05');
 });
 
 test('invalid JSON gets a parse error and use_project on the current project is a no-op', async (t) => {
@@ -357,6 +412,39 @@ test('invalid JSON gets a parse error and use_project on the current project is 
     }, 10);
   });
   assert.equal(parseError.error.code, -32700);
+});
+
+test('requests pipelined during initialize wait for the backend tool list', async (t) => {
+  const gateway = await startGateway(t);
+  const initPromise = gateway.request(700, 'initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'gateway-test', version: '1' },
+  });
+  const listPromise = gateway.request(701, 'tools/list', {});
+  const [init, list] = await Promise.all([initPromise, listPromise]);
+  assert.ok(init.result.serverInfo);
+  assert.ok(list.result.tools.some((tool) => tool.name === 'application-info'));
+  const order = gateway.inbox
+    .filter((message) => message.id === 700 || message.id === 701)
+    .map((message) => message.id);
+  assert.deepEqual(order, [700, 701]);
+});
+
+test('a timed-out forwarded request cancels the backend request', async (t) => {
+  const gateway = await startGateway(t, { requestTimeout: 100 });
+  await initialize(gateway);
+
+  const held = gateway.waitForEvent((event) => event.type === 'held');
+  const response = await gateway.request(88, 'resources/read', { uri: 'boost://x' });
+  assert.equal(response.error.code, -32000);
+  const request = await held;
+  const cancelled = await gateway.waitForEvent((event) => (
+    event.type === 'request'
+    && event.method === 'notifications/cancelled'
+    && event.params.requestId === request.id
+  ));
+  assert.equal(cancelled.params.requestId, request.id);
 });
 
 test('status reports the attached project and switching state', async (t) => {
