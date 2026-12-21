@@ -108,7 +108,9 @@ function help() {
   node boost.mjs status
 
 Variables: BOOST_STATE_DIR, BOOST_ROOTS (roots separated by "${delimiter}"; replaces defaults), BOOST_PROJECT,
-           BOOST_PHP, BOOST_SSH, BOOST_SSH_PHP, BOOST_SSH_PATH, BOOST_ALIASES`);
+           BOOST_PHP, BOOST_SSH, BOOST_SSH_PHP, BOOST_SSH_PATH, BOOST_ALIASES,
+           BOOST_INITIALIZE_TIMEOUT_MS, BOOST_SSH_INITIALIZE_TIMEOUT_MS, BOOST_SSH_PROBE_TIMEOUT_MS,
+           BOOST_REQUEST_TIMEOUT_MS, BOOST_REMOTE_CACHE_MS`);
 }
 
 if (command === 'list') {

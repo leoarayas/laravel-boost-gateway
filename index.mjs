@@ -20,7 +20,7 @@
  *   BOOST_SSH         ssh binary (default: OpenSSH on Windows, else `ssh`)
  *   BOOST_SSH_PHP     remote php command for `ssh://` projects (default: `php`)
  *   BOOST_SSH_PATH    remote PATH prepend for that php (default: none)
- *   BOOST_SSH_PROBE_TIMEOUT_MS       timeout for the remote artisan/boost probe
+ *   BOOST_SSH_PROBE_TIMEOUT_MS       timeout for the remote artisan/boost probe (default: 15000)
  *   BOOST_INITIALIZE_TIMEOUT_MS      time to initialize a local backend (default: 30000)
  *   BOOST_SSH_INITIALIZE_TIMEOUT_MS  time to initialize an SSH backend (default: 30000)
  *   BOOST_REQUEST_TIMEOUT_MS         forwarded request timeout (default: 180000)
@@ -354,6 +354,7 @@ function attachChild(dir, { proc, php }, info = null) {
 }
 
 function spawnChild(dir) {
+  if (shutdown.signal.aborted) return null;
   const remote = parseRemote(dir);
   let spawned;
   let php;
@@ -597,7 +598,7 @@ async function initializeChild(proc, timeout) {
  * the Boost child died. Concurrent callers share one restart.
  */
 async function ensureReadyChild() {
-  if (!target) return false;
+  if (shutdown.signal.aborted || !target) return false;
   if (childAlive() && childReady) return true;
   if (childInitPromise) return childInitPromise;
 
@@ -1008,9 +1009,6 @@ function onClientMessage(msg) {
     if (initializeStarted) {
       return replyError(id, -32600, 'Already initialized.');
     }
-    if (pendingProjectOperations > 0) {
-      return replyError(id, -32000, 'Laravel Boost is changing projects. Retry initialize after the change completes.');
-    }
     initializeStarted = true;
     queueProjectOperation(() => handleInitialize(id, params)).catch((err) => replyError(id, -32603, err.message));
     return;
@@ -1063,8 +1061,16 @@ function handleReadyMessage(msg) {
     }
     if (id === undefined) return;
     const fallback = () => reply(id, withControlTools({ tools: [] }));
-    forward(id, method, params, withControlTools, { fallback, onError: fallback })
-      .catch(() => fallback());
+    forward(id, method, params, withControlTools, {
+      fallback,
+      onError: (error) => {
+        log(`tools/list failed: ${error?.message ?? 'unknown error'}`);
+        fallback();
+      },
+    }).catch((err) => {
+      log(`tools/list failed: ${err.message}`);
+      fallback();
+    });
     return;
   }
 
@@ -1163,8 +1169,7 @@ process.stdin.on('data', (chunk) => {
 });
 
 function stopGateway() {
-  if (shutdown.signal.aborted) return;
-  shutdown.abort();
+  if (!shutdown.signal.aborted) shutdown.abort();
   stopChild(switchingChild);
   stopChild();
 }

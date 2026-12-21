@@ -156,7 +156,7 @@ shell-quoted.
 | `BOOST_STATE_DIR` | `~/.mcpmux-boost` | Where `state.json` lives |
 | `BOOST_PROJECT` | — | Forces the initial project (wins over the state file); accepts a local path or `ssh://host/path` |
 | `BOOST_PHP` | auto-detected | PHP binary to run `artisan` with (local projects) |
-| `BOOST_ROOTS` | `~/Sites` + `~/repos` | Roots to search, separated by the OS path delimiter; when set it **replaces** the defaults (and can restrict them) |
+| `BOOST_ROOTS` | `~/Sites` + `~/repos` | Roots to search, separated by the OS path delimiter; when set it **replaces** the defaults (and can restrict them); an empty value means no roots |
 | `BOOST_ALIASES` | — | `name=folder`, `name=ssh://host/path` pairs separated by `;` or newlines |
 | `BOOST_SSH` | OpenSSH on Windows, else `ssh` | `ssh` binary used for `ssh://` projects |
 | `BOOST_SSH_PHP` | `php` | PHP executable on the remote host |
@@ -240,7 +240,7 @@ SSH quoting and the CLI on Linux, macOS and Windows in CI.
 
 | Symptom | Cause / fix |
 |---|---|
-| `tools/list` only returns `use_project` and `status` | No project attached yet. Call `use_project` (or `boost-gateway use`). |
+| `tools/list` only returns `use_project` and `status` | No project attached yet, or the attached backend failed `tools/list`. Call `use_project`; if a project is attached, check the gateway stderr for `tools/list failed`. |
 | `status` shows `boostInstalled: false` | That project has no `vendor/laravel/boost`: `composer require laravel/boost --dev && php artisan boost:install`. |
 | `No Laravel project found` | No `artisan` in the resolved path. Pass an absolute path, or add the root to `BOOST_ROOTS`. |
 | `Ambiguous project "x"` | Several folders share the prefix or name. Use a full folder name or an absolute path; the error lists the matches. |

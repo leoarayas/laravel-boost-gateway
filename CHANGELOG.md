@@ -55,5 +55,12 @@
   crashing the gateway.
 - Added cross-direction ID collision, pre-ready cancellation, malformed-tools
   and probe-cancellation regression tests.
+- `tools/list` fallbacks log the backend failure to stderr instead of silently
+  masquerading as an unattached gateway.
+- Shutdown aborts project operations and `spawnChild`, so a queued switch can
+  no longer start a backend after the gateway is stopping.
+- `BOOST_ROOTS=""` now means no roots (absolute paths and `ssh://` only).
+- Added a tag-driven release workflow that checks version/tag consistency,
+  runs the suite, packs the tarball and publishes a GitHub release.
 - Added `package.json`, metadata, CI matrix, `SECURITY.md`, `CONTRIBUTING.md`
   and unit/gateway regression tests.

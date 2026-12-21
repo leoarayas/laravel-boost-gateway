@@ -633,6 +633,27 @@ test('shutdown kills a backend that is still in its initial handshake', async (t
   assert.ok(gateway.events.some((event) => event.type === 'kill'));
 });
 
+test('no backend is spawned after shutdown', async (t) => {
+  const gateway = await startGateway(t, { hungInitialize: true });
+  gateway.request(900, 'initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'gateway-test', version: '1' },
+  }).catch(() => {});
+  gateway.child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 901,
+    method: 'tools/call',
+    params: { name: 'use_project', arguments: { project: gateway.project } },
+  }) + '\n');
+  await gateway.waitForEvent((event) => event.type === 'initializeHung');
+  const exited = once(gateway.child, 'exit');
+  gateway.child.stdin.end();
+  await exited;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(gateway.events.filter((event) => event.type === 'spawn').length, 1);
+});
+
 test('a hung local initialize returns control-only within its own timeout', async (t) => {
   const gateway = await startGateway(t, { hungInitialize: true, initTimeout: 100 });
   const started = Date.now();

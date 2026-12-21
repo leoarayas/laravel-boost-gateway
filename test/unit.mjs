@@ -149,6 +149,7 @@ test('projectRoots de-duplicates and ignores missing or file roots', (t) => {
   const roots = projectRoots({ BOOST_ROOTS: [good, good, file, join(base, 'missing')].join(delimiter) });
   assert.deepEqual(roots, [resolve(good)]);
   assert.ok(!roots.includes(resolve(file)));
+  assert.deepEqual(projectRoots({ BOOST_ROOTS: '' }), []);
 });
 
 test('CLI rejects blank input, reports ambiguity, survives a bad root and honors BOOST_PROJECT', (t) => {

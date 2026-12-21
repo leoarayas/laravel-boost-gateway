@@ -208,9 +208,10 @@ export function projectAliases(env = process.env) {
  * `BOOST_ROOTS` replaces the default roots (so it can also restrict them).
  */
 export function projectRoots(env = process.env) {
-  const roots = (env.BOOST_ROOTS
-    ? env.BOOST_ROOTS.split(delimiter)
-    : [join(homedir(), 'Sites'), join(homedir(), 'repos')]
+  const configured = env.BOOST_ROOTS;
+  const roots = (configured === undefined
+    ? [join(homedir(), 'Sites'), join(homedir(), 'repos')]
+    : configured.split(delimiter).filter(Boolean)
   ).filter((root) => {
     try {
       return statSync(root).isDirectory();
