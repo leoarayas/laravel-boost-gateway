@@ -355,12 +355,17 @@ test('restart after a child crash re-initializes the backend before forwarding',
   const list = await gateway.call('tools/list', {});
   assert.ok(list.result.tools.some((tool) => tool.name === 'use_project'));
   assert.ok(list.result.tools.some((tool) => tool.name === 'application-info'));
+  // IPC reports and stdout replies travel independently. Drain the initial
+  // request report before using the event count as the restart boundary.
+  await gateway.waitForEvent((event) => event.type === 'request' && event.method === 'tools/list');
 
   const before = gateway.events.length;
   gateway.child.send({ type: 'kill' });
   await gateway.waitForEvent((event) => event.type === 'kill');
   const restarted = await gateway.call('tools/list', {});
   assert.ok(restarted.result.tools.some((tool) => tool.name === 'application-info'));
+  await gateway.waitForEvent((event) => event.type === 'request'
+    && event.method === 'tools/list' && gateway.events.indexOf(event) >= before);
   const afterKill = gateway.events.slice(before);
   assert.ok(afterKill.some((event) => event.type === 'request' && event.method === 'initialize'));
   assert.ok(afterKill.some((event) => event.type === 'request' && event.method === 'tools/list'));
